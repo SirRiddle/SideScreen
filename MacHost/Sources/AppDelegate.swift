@@ -166,10 +166,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             Task {
                 await self.checkPermissions()
                 if self.settings.hasScreenRecordingPermission {
-                    guard await self.waitForUSBDeviceIfNeeded() else {
-                        debugLog("Auto-start: streaming was started by hand while waiting for a USB device")
-                        return
-                    }
+                    guard await self.waitForUSBDeviceIfNeeded() else { return }
                     await self.startServer()
                 } else {
                     debugLog("Auto-start skipped: Screen Recording permission not granted")
@@ -185,13 +182,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// refresh already keeps (`usbDeviceConnected` counts only ready, physical
     /// devices), so the main actor never waits on adb itself.
     /// Leaving USB mode ends the wait. Returns false when the user started
-    /// streaming by hand meanwhile.
+    /// streaming by hand meanwhile or turned auto-start off. If adb itself
+    /// hangs, the status never turns ready and auto-start keeps waiting; USB
+    /// can't work then anyway, and Start still works by hand.
     @MainActor
     private func waitForUSBDeviceIfNeeded() async -> Bool {
         let waitStarted = Date()
         var logged = false
         while settings.connectionMode == .usb && !settings.usbDeviceConnected {
-            if settings.isRunning || isStartingServer { return false }
+            if settings.isRunning || isStartingServer {
+                debugLog("Auto-start: streaming was started by hand while waiting for a USB device")
+                return false
+            }
+            if !settings.autoStartStreamingOnLaunch {
+                debugLog("Auto-start: turned off while waiting for a USB device")
+                return false
+            }
             // Without adb, USB can't work either way: start as before instead
             // of waiting forever. The login-shell PATH lookup runs in the
             // background (≤ 3 s), so give it time to find adb first.

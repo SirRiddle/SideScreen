@@ -1,0 +1,86 @@
+#!/bin/bash
+# What upstream (tranvuongquocdat/SideScreen) has that the fork hasn't triaged yet.
+#
+# Reads the sync point and the PR table from UPSTREAM_SYNC.md, fetches
+# upstream/main WITHOUT tags (upstream's numeric tags collide with the fork's
+# versions, and release.yml fires on numeric tags), and lists:
+#   - upstream commits after the sync point (NEW unless the ledger has a row);
+#   - open upstream PRs: NEW (no row), CHANGED (head moved since triage), triaged.
+#
+# Exit codes: 0 nothing to triage, 3 something to triage, 2 setup error.
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+LEDGER="$ROOT_DIR/UPSTREAM_SYNC.md"
+UPSTREAM_REPO="tranvuongquocdat/SideScreen"
+cd "$ROOT_DIR"
+
+[ -f "$LEDGER" ] || { echo "Missing $LEDGER" >&2; exit 2; }
+
+if ! git remote get-url upstream >/dev/null 2>&1; then
+    git remote add upstream "https://github.com/$UPSTREAM_REPO.git"
+fi
+git config remote.upstream.tagOpt --no-tags
+git fetch --quiet --no-tags upstream main
+
+SYNC_POINT="$(sed -n 's/^<!-- sync-point: \([0-9a-f]\{7,40\}\) -->$/\1/p' "$LEDGER" | head -1)"
+[ -n "$SYNC_POINT" ] || { echo "No <!-- sync-point: <sha> --> marker in $LEDGER" >&2; exit 2; }
+git cat-file -e "$SYNC_POINT^{commit}" 2>/dev/null || { echo "Sync point $SYNC_POINT not found after fetch" >&2; exit 2; }
+
+pending=0
+echo "Sync point: $(git log -1 --format='%h %ad %s' --date=short "$SYNC_POINT")"
+echo
+echo "== Upstream commits after the sync point"
+commits="$(git log --reverse --format='%h%x09%ad%x09%s' --date=short "$SYNC_POINT..upstream/main")"
+if [ -z "$commits" ]; then
+    echo "   none"
+else
+    while IFS=$'\t' read -r sha date subject; do
+        if grep -qE "^\| $sha " "$LEDGER"; then
+            state="triaged"
+        else
+            state="NEW"
+            pending=1
+        fi
+        printf '   %-8s %s %s  %s\n' "$state" "$sha" "$date" "$subject"
+    done <<< "$commits"
+fi
+
+echo
+echo "== Open upstream PRs"
+if ! command -v gh >/dev/null 2>&1; then
+    echo "   gh (GitHub CLI) not installed: list them at https://github.com/$UPSTREAM_REPO/pulls"
+    pending=1
+else
+    prs="$(gh pr list -R "$UPSTREAM_REPO" --state open --limit 200 \
+        --json number,headRefOid,updatedAt,title \
+        --jq '.[] | [(.number|tostring), .headRefOid[0:7], .updatedAt[0:10], .title] | @tsv')"
+    if [ -z "$prs" ]; then
+        echo "   none"
+    fi
+    while IFS=$'\t' read -r num head updated title; do
+        [ -n "$num" ] || continue
+        row="$(grep -E "^\| #$num \|" "$LEDGER" | head -1 || true)"
+        if [ -z "$row" ]; then
+            state="NEW"
+            pending=1
+        else
+            seen="$(printf '%s' "$row" | awk -F'|' '{ gsub(/[ `]/, "", $3); print $3 }')"
+            if [ "$seen" = "$head" ]; then
+                state="triaged"
+            else
+                state="CHANGED(was $seen)"
+                pending=1
+            fi
+        fi
+        printf '   %-20s #%-4s %s %s  %s\n' "$state" "$num" "$head" "$updated" "$title"
+    done <<< "$prs"
+fi
+
+echo
+if [ "$pending" -eq 0 ]; then
+    echo "Nothing to triage."
+    exit 0
+fi
+echo "Triage the NEW / CHANGED items and record them in UPSTREAM_SYNC.md (runbook at its end)."
+exit 3

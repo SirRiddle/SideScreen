@@ -30,7 +30,7 @@ cd AndroidClient && ./gradlew :app:testDebugUnitTest   # JUnit4 unit tests
 ./scripts/bump-version.sh [major|minor|patch]  # edits ONLY VERSION; gradle + scripts read it at build time
 ```
 
-CI: `.github/workflows/build-mac.yml` (macos-15, universal build + swift test + swiftlint --strict), `build-android.yml` (JDK 17, assembleDebug + ktlint), `release.yml` (on numeric tags).
+CI: `.github/workflows/build-mac.yml` (macos-15, universal build + swift test + swiftlint --strict), `build-android.yml` (JDK 17, assembleDebug + unit tests + ktlint), `release.yml` (on numeric tags).
 
 ## Architecture
 
@@ -83,11 +83,9 @@ Hard invariants (golden-byte tests in `HandshakeCodecTests.swift` / `AuthHandsha
 
 ## Upstream sync (tranvuongquocdat/SideScreen, remote `upstream`)
 
-Synced through upstream **`73b8067`** (1.1.1, 2026-11-07); next sync: `git log --oneline 73b8067..upstream/main`. Cherry-picked with `-x` (commit messages name the upstream SHA). Deliberately NOT taken from 0.11.3..1.1.1:
+Synced through upstream **`6ec6e31`** (1.2.1, 2026-11-24), triaged 2026-12-02. **`UPSTREAM_SYNC.md` is the ledger**: a verdict for every upstream commit and open PR (taken / adapted / skipped / deferred / rejected, with the fork commit and the reason), plus the sync runbook. Start every sync with `scripts/upstream-check.sh` (lists NEW / CHANGED upstream work; exit 3 = something to triage); the `upstream-sync` project skill walks the whole loop.
 
-- Play Store only: upload-key signing / AAB (`0d2797b` #83, partly), Play in-app updates (`4d782ee` #86, R8 part taken), in-app review prompt + "Report a problem" link (`2691d68` #98, crash fix taken), Play docs/listing (`0c79609`, `06ea9ac`, `9683d55`).
-- Demo mode + bundled videos (`6aea947` #85) — optional, could be taken later.
-- Developer ID signing + notarization (`7369399` #104) — needs a paid Apple account; the fork uses a self-signed identity instead (`scripts/setup_fork_signing.sh`).
-- Upstream's Sparkle feed/key (`7ea10ea` #107) — mechanics taken, feed + key replaced with the fork's own; the About popover was not taken.
-- Website (`1fb795c`, `1dfa4fd`, `3d7ae82`, `73b8067`), upstream release chores (`88f5ba1`, `561e982`, `fcddb9e`, `977e84a`, `a4d8107`), privacy policy.
-- Open upstream PRs: #43 (unique parts already in), #33 stylus (breaks wire invariant 3). #80 partly ported (device parsing/hints, no picker).
+- **Never fetch upstream tags** (`remote.upstream.tagOpt --no-tags`, set by the script): upstream's `1.2.0`/`1.2.1` are different commits from the fork's, and `release.yml` fires on numeric tags. Push branches by name, never `--tags`.
+- Review every sync branch before pushing: `delegate_task` → provider `codex`, model `gpt-6.2-sol`, `reasoningEffort: high`, role `review`, with a self-contained brief (branch, `main..HEAD`, wire invariants, upstream PR numbers).
+- Policy in one line: take fixes/diagnostics/latency-neutral perf; skip Play Store, SideScreen Pro upsell, website, upstream release chores, notarization, upstream Sparkle feed/key; defer redesigns, licensing and minSdk changes to the owner; reject anything that breaks a wire invariant.
+- Pending owner decisions: upstream 1.2.1 Settings sidebar redesign (`f0d9f4a`, minus its Pro upsell), #127 minSdk 22, #128 x264 (GPL) fallback, demo mode (`6aea947` #85).

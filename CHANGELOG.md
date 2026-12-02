@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Synced with upstream 1.2.1 plus the bug fixes from open upstream pull requests. The upstream changes for SideScreen Pro, the website and the redesigned Mac Settings window are not included (see `UPSTREAM_SYNC.md`).
+
+### Fixed
+- **Mac: auto-start in USB mode waits for the tablet** (upstream #125). With Launch at Login and auto-start on, the app no longer creates an empty virtual display, which the cursor could wander onto, before a tablet is plugged in. It starts as soon as a tablet is ready for USB. Starting by hand, or switching to WiFi, ends the wait.
+- **Mac: changing the scaling in System Settings while streaming** (upstream #63 follow-up). Modes with a different shape no longer letterbox the picture, and the tablet shows the resolution actually in use.
+- **Mac: encoder failures show up in the log** (upstream #126). A black tablet caused by VideoToolbox rejecting a setting now leaves the reason in `/tmp/sidescreen.log`.
+- **Android: WiFi connections over a VPN or the tablet's own hotspot** (upstream #122). The connection is tied to the WiFi network only when the Mac is on that network, so a Mac reached over Tailscale or another VPN, or a Mac joined to the tablet's hotspot, can be reached.
+- **Android: the in-stream Settings scrolls to its end on small screens** (upstream 1.2.0).
+- Android: a portrait screen is no longer required to install the app (upstream 1.2.0).
+
+### Changed
+- **Android: lower decode latency on MediaTek tablets** (upstream #124). The MediaTek low-latency decode mode is turned on. The PR author measured about 85 → 30 ms on an older MediaTek tablet; other decoders ignore the setting.
+
 ---
 
 <a id="1.2.0"></a>

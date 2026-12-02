@@ -1,0 +1,106 @@
+# Upstream sync ledger
+
+This fork tracks [tranvuongquocdat/SideScreen](https://github.com/tranvuongquocdat/SideScreen) (git remote `upstream`).
+This file records every upstream commit and open PR the fork has triaged: what was taken, what was skipped and why,
+and where it landed. `scripts/upstream-check.sh` reads it to list what is new or changed since the last triage.
+Humans and agents both work from this file; the runbook is at the end.
+
+<!-- sync-point: 6ec6e317e448b2858340824b286293423a54f202 -->
+**Sync point:** upstream `main` @ `6ec6e31` (upstream 1.2.1, 2026-11-24), triaged 2026-12-02.
+Every upstream commit up to and including it has a verdict (rows below, or the history section for older syncs).
+
+Verdicts: **taken** (cherry-picked as is) · **adapted** (ported with fork-specific changes, listed in the
+commit message) · **partial** (only some hunks) · **covered** (the fork already has the fix) · **skipped**
+(doesn't apply to the fork) · **deferred** (could apply; needs an owner decision) · **rejected** (conflicts with
+fork rules, e.g. the wire invariants in `CLAUDE.md`).
+
+## Upstream commits since the previous sync point (`73b8067`)
+
+| Upstream | Date | Subject | Verdict | Fork commit | Why |
+|---|---|---|---|---|---|
+| dd6908d | 2026-11-23 | release: 1.2.0 — SideScreen Pro, Android settings fix | partial | 14c6749 | Took the Android settings-dialog height fix and `screen.portrait required=false`. Left out the Play `versionCodeOffset`, the Pro privacy-policy section, the changelog and `VERSION`. |
+| 5f7227e | 2026-11-23 | web: SideScreen Pro page | skipped | — | Website / SideScreen Pro marketing. |
+| bb0bfc7 | 2026-11-23 | web: Pro is free for earlier donors | skipped | — | Website. |
+| 5397643 | 2026-11-23 | web: donors write from the address they donated with | skipped | — | Website. |
+| 0446f6d | 2026-11-23 | web: warmer thanks to earlier donors | skipped | — | Website. |
+| f0d9f4a | 2026-11-24 | release: 1.2.1 — new Settings window on the Mac | deferred | — | Rewrites `SettingsWindow.swift` (sidebar panes) and adds Pro upsell: a FREE badge, multi-tablet / tablet audio / per-tablet display greyed out as "Pro", and an About link to the Pro page. It has no behaviour fixes: outside the views, only the window became resizable with a remembered frame. The fork has changed that file a lot since `73b8067` (per-tablet profiles, Low latency at 120 Hz, ADB path, bitrate Max). Porting the layout without the Pro UI needs the owner's go-ahead. |
+| 6ec6e31 | 2026-11-24 | docs: changelog — SideScreen Pro is 1.2.1 too | skipped | — | Upstream changelog. |
+
+## Open upstream PRs
+
+`Head` is the PR head commit when it was last triaged. If the PR's head moves, `scripts/upstream-check.sh` reports it as CHANGED.
+
+| PR | Head | Triaged | Title | Verdict | Fork commit(s) | Notes |
+|---|---|---|---|---|---|---|
+| #128 | bf630f7 | 2026-12-02 | feat(mac): x264 fallback when there is no hardware H.264 encoder | deferred | — | A feature, not a fix. It loads GPL-2.0 libx264 at runtime, adds a new C target and needs `brew install x264` on the build machine and the user's Mac. It only helps Macs without a hardware H.264 encoder (Hackintosh, some old Intel). Revisit if a user hits it. |
+| #127 | e8f6270 | 2026-12-02 | feat(android): support Android 5.1+ (minSdk 22) | deferred | — | Scope decision (minSdk 26 → 22). Its Mac-side `adb reverse --list` workaround matters only for Android < 6 devices. |
+| #126 | 24d973e | 2026-12-02 | fix(mac): log VideoToolbox encoder failures | adapted | 96a1e05 | Per-session budgets on the encoder lock (errors and drops separate). Also frees the frame refcon on error and drop paths. |
+| #125 | 485765d | 2026-12-02 | fix(mac): auto-start in USB mode waits for a device | adapted | 286d366 | Polls the status the 2 s refresh already keeps (no `adb` on the main actor). Leaving USB mode or a manual start ends the wait. Without adb, auto-start goes ahead after 8 s. |
+| #124 | bd5c775 | 2026-12-02 | fix(android): enable MediaTek low-latency decode mode | taken | e936fe9 | Vendor key, ignored by non-MediaTek decoders. Measured only on Android 5.1 MediaTek; not yet verified on API 26–28 MediaTek devices. |
+| #122 | 9df27fe | 2026-12-02 | fix(android): bind the wireless socket to WiFi only when the Mac is on its subnet | taken | b10bee5 | Fixes Macs reached over a VPN (upstream issue #121) and a Mac joined to the tablet's own hotspot. |
+| #80 | 42d0451 | 2026-11-11 | fix(mac): select USB devices and show ADB errors | partial | dd193c4 | Device parsing and hints ported; the device picker was not. |
+| #68 | 7e43579 | 2026-11-11 | fix: keep the stream alive across keyboard and dark-theme configuration changes | covered | 04e5917 | The fork's `configChanges` includes `keyboard`, `navigation` and `uiMode`. |
+| #63 | 4d01dcc | 2026-12-02 | feat(mac): register a HiDPI mode ladder so macOS offers scaling | taken | 9bff37b, d43f06a | The ladder was merged at `0ca505b` (identical to the rebased `645d7df`). The later `4d01dcc` fix (follow System Settings mode changes) came in this sync as d43f06a. |
+| #58 | 0213caf | 2026-11-11 | feat(android): add responsive landscape settings dialog | taken | 9b69d68 | |
+| #51 | 76247b7 | 2026-11-11 | feat(mac): Pen / Draw Mode — single pointer draws instead of scrolling | taken | 0955576 | |
+| #46 | fc33837 | 2026-11-11 | fix(mac): release remote drag during touch teardown | taken | 52794a4 | |
+| #43 | 7434528 | 2026-11-11 | fix: restore tablet cursor after display sleep/wake | covered | 4fe0ac3 | The parts unique to this PR were already in the fork (upstream #42 port). |
+| #33 | 2e28c9e | 2026-11-11 | Add stylus pressure, tilt, and hover support | rejected | — | Adds a payload to an existing message type (touch) without advert+ack negotiation, which breaks wire invariant 3. |
+
+## Earlier syncs (before `73b8067`)
+
+Synced through upstream `73b8067` (1.1.1, 2026-11-07) on 2026-11-11 (fork 1.2.0, merge `a989965`). Cherry-picks
+carry `-x`, so `git log --grep 'cherry picked from'` lists them. Deliberately not taken from 0.11.3..1.1.1:
+
+- Play Store only: upload-key signing / AAB (`0d2797b` #83, partly), Play in-app updates (`4d782ee` #86, R8 part taken),
+  in-app review prompt + "Report a problem" link (`2691d68` #98, crash fix taken), Play docs/listing (`0c79609`, `06ea9ac`, `9683d55`).
+- Demo mode + bundled videos (`6aea947` #85). Optional, could be taken later.
+- Developer ID signing + notarization (`7369399` #104). It needs a paid Apple account; the fork has its own
+  self-signed identity instead (`scripts/setup_fork_signing.sh`).
+- Upstream's Sparkle feed and key (`7ea10ea` #107). The mechanics were taken, with the fork's own feed and key; the
+  About popover was not taken.
+- Website (`1fb795c`, `1dfa4fd`, `3d7ae82`, `73b8067`), upstream release chores (`88f5ba1`, `561e982`, `fcddb9e`,
+  `977e84a`, `a4d8107`), privacy policy.
+
+## Runbook (humans and agents)
+
+1. **See what's new:** `scripts/upstream-check.sh`. It fetches `upstream/main` **without tags** and prints every
+   commit after the sync point and every open PR, marked NEW, CHANGED or triaged. It exits 3 when there is
+   something to triage.
+   - Never fetch upstream tags. Upstream's `1.2.0` / `1.2.1` are different commits from the fork's, and
+     `release.yml` fires on numeric tags. The script sets `remote.upstream.tagOpt --no-tags`.
+2. **Read each item:** `git show <sha>`, `gh pr view N -R tranvuongquocdat/SideScreen`, `gh pr diff N -R …`.
+   Check whether the fork already has it (`git log --grep`, grep the code); the fork has diverged a lot from
+   upstream in `SettingsWindow.swift`, `ScreenCapture.swift`, `VideoEncoder.swift` and `AppDelegate.swift`.
+3. **Decide by fork policy:**
+   - *Take:* bug fixes, crash fixes, diagnostics, and performance changes that don't add latency (lowest input
+     lag at ≥ 120 Hz comes first, then picture quality).
+   - *Skip:* anything only for the Play Store (AAB, upload key, in-app update/review, `versionCodeOffset`), SideScreen
+     Pro marketing or upsell, the website, upstream release chores, Developer ID / notarization, and upstream's
+     Sparkle feed or key.
+   - *Defer to the owner:* redesigns, large features, licensing changes (GPL), minSdk changes.
+   - *Reject:* anything that breaks a wire invariant in `CLAUDE.md`.
+4. **Port on a branch** `sync/upstream-<upstream version>`:
+   - `git fetch --no-tags upstream pull/N/head:refs/remotes/upstream-pr/N`, then `git cherry-pick -x <sha>`, and
+     add ` (upstream #N)` to the subject.
+   - For an adapted port: you are the author, add a `Co-authored-by:` trailer for the PR author, write "Adapted from
+     upstream PR #N (<sha>)" and list how the port differs.
+   - For a partial pick: `git cherry-pick -x -n`, drop the unwanted hunks, and put `(cherry picked from commit <sha>, partial)` in the message.
+5. **Verify:**
+   - Mac: `swift build`, `swift test` and `swiftlint lint --strict`. These need full Xcode, because the
+     Command Line Tools lack the SwiftUI macro plugin and XCTest. On a machine with only the CLT, type-check a
+     scratch copy with `@State` replaced by a `typealias LegacyState = SwiftUI.State` shim, and let fork CI run
+     the tests and lint.
+   - Android (JDK 17, e.g. Android Studio's JBR): `./gradlew assembleDebug :app:testDebugUnitTest`, plus ktlint.
+6. **Review before pushing:** a separate reviewer reads `main..HEAD`, by default T3 `delegate_task` with provider
+   `codex`, model `gpt-6.2-sol`, `reasoningEffort: high`, role `review`.
+   - Give it a brief that stands on its own: the branch, the range, the wire invariants and the upstream PR numbers.
+   - Ask it to find defects, not to confirm your choices.
+   - Fix the findings; small ones yourself. Re-review if a fix is substantial.
+7. **Record:**
+   - Add or update the rows above (verdict, fork commit, why) and move the `sync-point` marker and the summary line.
+   - Update the sync line in `CLAUDE.md` and add user-facing entries under `[Unreleased]` in `CHANGELOG.md`.
+8. **Push:**
+   - Push the branch by name (`git push origin sync/…`). Never use `--tags` or `--follow-tags`.
+   - Open a PR on the fork (CI runs on PRs to `main`) and merge it with a merge commit once CI is green.
+   - Releasing (`scripts/bump-version.sh`, `scripts/release.sh`) is a separate step for the owner to decide.

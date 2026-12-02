@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Context for agents working in this repo. Version of record: `VERSION` (currently 1.2.0).
+Context for agents working in this repo. Version of record: `VERSION` (currently 1.2.1).
 
 ## What this is
 

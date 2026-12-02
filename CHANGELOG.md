@@ -9,17 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Synced with upstream 1.2.1 plus the bug fixes from open upstream pull requests. The upstream changes for SideScreen Pro, the website and the redesigned Mac Settings window are not included (see `UPSTREAM_SYNC.md`).
+---
+
+<a id="1.2.1"></a>
+## [1.2.1] - 2026-12-02
+
+This release brings in selected changes from upstream through 1.2.1 and fixes from open upstream pull requests. It omits SideScreen Pro, the website and the redesigned Mac Settings window. See `UPSTREAM_SYNC.md` for details.
 
 ### Fixed
-- **Mac: auto-start in USB mode waits for the tablet** (upstream #125). With Launch at Login and auto-start on, the app no longer creates an empty virtual display, which the cursor could wander onto, before a tablet is plugged in. It starts as soon as a tablet is ready for USB. Starting by hand, or switching to WiFi, ends the wait.
-- **Mac: encoder failures show up in the log** (upstream #126). A black tablet caused by VideoToolbox rejecting a setting now leaves the reason in `/tmp/sidescreen.log`.
-- **Android: WiFi connections over a VPN or the tablet's own hotspot** (upstream #122). The connection is tied to the WiFi network only when the Mac is on that network, so a Mac reached over Tailscale or another VPN, or a Mac joined to the tablet's hotspot, can be reached. A Mac on a WiFi network without internet can now be reached while mobile data is on. A VPN route that points at the Mac more precisely than the WiFi network wins. If an always-on VPN blocks the WiFi path, the app uses normal routing instead of failing.
+- **Mac: USB auto-start waits for a ready tablet when ADB is available** (upstream #125). With auto-start on, the app no longer creates an empty virtual display, which the cursor could wander onto, before a tablet is ready for USB. Starting manually or switching to WiFi ends the wait. If ADB is unavailable, auto-start proceeds after about eight seconds.
+- **Mac: encoder failures show up in the log** (upstream #126). `/tmp/sidescreen.log` now records the first few VideoToolbox frame submission errors, callback errors and dropped frames per encoder session.
+- **Android: WiFi connections over a VPN or the tablet's own hotspot** (upstream #122). The connection is tied to the WiFi network only when the Mac is on that network, so a Mac reached over Tailscale or another VPN, or a Mac joined to the tablet's hotspot, can be reached. A Mac on a WiFi network without internet can now be reached while mobile data is on. If a more specific VPN route matches the Mac's address, the app leaves routing to Android. If Android rejects the WiFi socket bind, the app tries the connection using default routing.
 - **Android: the in-stream Settings scrolls to its end on small screens** (upstream 1.2.0).
 - Android: a portrait screen is no longer required to install the app (upstream 1.2.0).
 
 ### Changed
-- Android: MediaTek's low-latency decode mode is turned on (upstream #124). The PR author measured decode latency dropping from about 85 to 30 ms on an Android 5.1 MediaTek tablet. It hasn't been measured on the Android 8+ tablets this app supports, and other decoders ignore the setting.
+- Android: the first decoder configuration attempt requests MediaTek's low-latency mode (upstream #124). The PR author measured average decode latency dropping from about 85 ms to 30 ms on an Android 5.1 MediaTek tablet. The change remains unverified on the supported Android 8+ devices.
+
+### Upgrading
+- **Mac:** 1.2.0 installs this update through Side Screen's updater and keeps its permissions.
+- **Android:** updates 1.2.0 in place. A tablet still on 0.12.x needs the one-time uninstall described under 1.2.0.
+- **Both apps** work with older versions of the other: this release does not change the wire protocol.
 
 ---
 

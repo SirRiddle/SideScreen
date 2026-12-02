@@ -34,10 +34,10 @@ fork rules, e.g. the wire invariants in `CLAUDE.md`).
 |---|---|---|---|---|---|---|
 | #128 | bf630f7 | 2026-12-02 | feat(mac): x264 fallback when there is no hardware H.264 encoder | deferred | — | A feature, not a fix. It loads GPL-2.0 libx264 at runtime, adds a new C target and needs `brew install x264` on the build machine and the user's Mac. It only helps Macs without a hardware H.264 encoder (Hackintosh, some old Intel). Revisit if a user hits it. |
 | #127 | e8f6270 | 2026-12-02 | feat(android): support Android 5.1+ (minSdk 22) | deferred | — | Scope decision (minSdk 26 → 22). Its Mac-side `adb reverse --list` workaround matters only for Android < 6 devices. |
-| #126 | 24d973e | 2026-12-02 | fix(mac): log VideoToolbox encoder failures | adapted | 96a1e05, 40f3161 | Per-session budgets on the encoder lock (errors and drops separate). Failed and dropped frames now free their refcon and release the fork's encode gate at once, instead of after its 250 ms timeout. |
-| #125 | 485765d | 2026-12-02 | fix(mac): auto-start in USB mode waits for a device | adapted | 286d366, 97136c2 | Polls the status the 2 s refresh already keeps (no `adb` on the main actor). Leaving USB mode, a manual start or turning auto-start off ends the wait. Without adb, auto-start goes ahead after 8 s. If adb hangs, it keeps waiting. |
+| #126 | 24d973e | 2026-12-02 | fix(mac): log VideoToolbox encoder failures | adapted | 96a1e05, 40f3161, 8c7b07b | Per-session budgets on the encoder lock (errors and drops separate). Failed and dropped frames free their refcon. An early release of the encode gate on drops was tried and reverted (backlog B8). |
+| #125 | 485765d | 2026-12-02 | fix(mac): auto-start in USB mode waits for a device | adapted | 286d366, 97136c2, 4ba8707 | Polls the status the 2 s refresh already keeps (no `adb` on the main actor). Leaving USB mode, a manual start or turning auto-start off ends the wait. Without adb, auto-start goes ahead after 8 s. If adb hangs, it keeps waiting. |
 | #124 | bd5c775 | 2026-12-02 | fix(android): enable MediaTek low-latency decode mode | taken | e936fe9 | Vendor key, ignored by non-MediaTek decoders. Measured only on Android 5.1 MediaTek; not yet verified on API 26–28 MediaTek devices. |
-| #122 | 9df27fe | 2026-12-02 | fix(android): bind the wireless socket to WiFi only when the Mac is on its subnet | adapted | b10bee5, fdc6c59 | Taken as is, then extended. Longest prefix wins against VPN routes (`WifiBindPolicy`); a WiFi network without internet counts; the host is resolved once. Fixes Macs reached over a VPN (upstream issue #121) and a Mac joined to the tablet's own hotspot. |
+| #122 | 9df27fe | 2026-12-02 | fix(android): bind the wireless socket to WiFi only when the Mac is on its subnet | adapted | b10bee5, fdc6c59, 34e0302 | Taken as is, then extended. Longest prefix wins against VPN routes (`WifiBindPolicy`); a tie goes to WiFi, as the fork always did. A WiFi network without internet counts, the host is resolved once, and if an always-on VPN rejects the bind the socket falls back to default routing. Fixes Macs reached over a VPN (upstream issue #121) and a Mac joined to the tablet's own hotspot. |
 | #80 | 42d0451 | 2026-11-11 | fix(mac): select USB devices and show ADB errors | partial | dd193c4 | Device parsing and hints ported; the device picker was not. |
 | #68 | 7e43579 | 2026-11-11 | fix: keep the stream alive across keyboard and dark-theme configuration changes | covered | 04e5917 | The fork's `configChanges` includes `keyboard`, `navigation` and `uiMode`. |
 | #63 | 4d01dcc | 2026-12-02 | feat(mac): register a HiDPI mode ladder so macOS offers scaling | partial | 9bff37b | The ladder was merged at `0ca505b` (identical to the rebased `645d7df`). **The follow-up `4d01dcc` is deferred and needs a rework** (it follows scaling changed in System Settings mid-stream, fixing letterboxing on off-aspect rungs and a stale desktop size). Ported as is, the review found three problems. (1) It sends display config to a client still in the handshake; it must wait for `connectionReady` and run on the server queue. (2) It triggers `rebuildEncoder`/`restartStream` mid-stream, where a superseded restart can stop the newer stream, the encoder is swapped before capture quiesces, and the CGDisplayStream fallback isn't resized. (3) Type 13 reverts to the configured resolution on reconnect. |
@@ -46,6 +46,22 @@ fork rules, e.g. the wire invariants in `CLAUDE.md`).
 | #46 | fc33837 | 2026-11-11 | fix(mac): release remote drag during touch teardown | taken | 52794a4 | |
 | #43 | 7434528 | 2026-12-02 | fix: restore tablet cursor after display sleep/wake | partial | 4fe0ac3 | The cursor/SCStream wake fix is in the fork (upstream #42 port). **Still to port:** `7434528` port-field draft commit (Start could read a stale port; port 0 accepted). Also check `d585b60` (background server teardown): the fork's `StreamingServer.stop()` still drains `frameQueue`/`receiveQueue` on the main thread, but the fork's sender pacing (b6f3701, one frame in flight) may already keep that drain short. Measure before porting. The 2026-11-11 note "unique parts already in" was wrong about these two. Its other commits overlap fork work (ADBLocator, #80 hints) and weren't re-checked line by line. |
 | #33 | 2e28c9e | 2026-11-11 | Add stylus pressure, tilt, and hover support | rejected | — | Adds a payload to an existing message type (touch) without advert+ack negotiation, which breaks wire invariant 3. |
+
+## Backlog
+
+Owner decisions and fixes still to port. `scripts/upstream-check.sh` prints the `open` rows. Close a row by setting
+its status to `done <fork commit>` or `dropped <reason>`. Keep `|` out of the cells.
+
+| ID | Upstream | Kind | What | Status |
+|---|---|---|---|---|
+| B1 | f0d9f4a | owner decision | Mac Settings sidebar redesign (upstream 1.2.1), without its SideScreen Pro upsell. | open |
+| B2 | #127 e8f6270 | owner decision | Android 5.1+ support (minSdk 26 → 22). | open |
+| B3 | #128 bf630f7 | owner decision | x264 fallback for Macs without a hardware H.264 encoder (GPL-2.0 libx264, loaded at runtime). | open |
+| B4 | 6aea947 (#85) | owner decision | Demo mode and bundled demo videos. | open |
+| B5 | #63 4d01dcc | port, needs rework | Follow scaling changed in System Settings mid-stream. Send config only once `connectionReady`, serialize with `negotiate`, fix the `restartStream` supersede race and the fallback size, keep type 13 live. | open |
+| B6 | #43 7434528 | port | Port-field draft commit: Start could read a stale port, and port 0 was accepted. | open |
+| B7 | #43 d585b60 | check, then port | Background server teardown. First measure whether the fork's sender pacing already keeps `stop()`'s main-thread drain short. | open |
+| B8 | fork (from #126) | fix | Release the encode gate on VideoToolbox drops or errors without waiting 250 ms. Needs per-submission IDs, and an unreadable encoded frame needs a keyframe. | open |
 
 ## Review log
 
@@ -58,6 +74,13 @@ Each sync branch is reviewed before it is pushed (runbook step 6).
   - Ledger corrected for #43.
   - The #63 follow-up was dropped from the branch and deferred; three of the findings were about it.
   - Accepted: a hung adb keeps the USB auto-start waiting.
+- **2026-12-02, second pass on the fixes** (codex `gpt-6.2-sol`, high).
+  - The early gate release on drops was reverted (8c7b07b → backlog B8).
+  - The auto-start toggle is re-checked after the last poll (4ba8707).
+  - A rejected WiFi bind falls back to default routing (34e0302).
+  - The check script reads an explicit backlog table and maps every setup error to exit 2.
+  - Accepted: an equal-prefix VPN route ties to WiFi. That is ambiguous either way and matches the fork's earlier
+    behaviour.
 
 ## Earlier syncs (before `73b8067`)
 
@@ -78,8 +101,7 @@ carry `-x`, so `git log --grep 'cherry picked from'` lists them. Deliberately no
 
 1. **See what's new:** `scripts/upstream-check.sh`. It fetches `upstream/main` **without tags** and prints every
    commit after the sync point and every open PR, marked NEW, CHANGED or triaged. It exits 3 when there is
-   something to triage. It then lists the ledger's backlog (deferred rows and fixes still to port), which exit 0
-   doesn't cover.
+   something to triage. It then prints the open rows of the Backlog table, which exit 0 doesn't cover.
    - Never fetch upstream tags. Upstream's `1.2.0` / `1.2.1` are different commits from the fork's, and
      `release.yml` fires on numeric tags. The script sets `remote.upstream.tagOpt --no-tags`.
 2. **Read each item:** `git show <sha>`, `gh pr view N -R tranvuongquocdat/SideScreen`, `gh pr diff N -R …`.

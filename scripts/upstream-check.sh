@@ -5,10 +5,11 @@
 # upstream/main WITHOUT tags (upstream's numeric tags collide with the fork's
 # versions, and release.yml fires on numeric tags), and lists:
 #   - upstream commits after the sync point (NEW unless the ledger has a row);
-#   - open upstream PRs: NEW (no row), CHANGED (head moved since triage), triaged.
+#   - open upstream PRs: NEW (no row), CHANGED (head moved since triage), triaged;
+#   - the ledger's Backlog rows still `open` (owner decisions, fixes to port).
 #
-# Exit codes: 0 nothing to triage, 3 something to triage, 2 setup or
-# network error (no ledger, fetch or gh failed).
+# Exit codes: 0 nothing new to triage, 3 something new to triage, 2 setup or
+# network error (no ledger, git/gh missing or failing).
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -19,9 +20,9 @@ cd "$ROOT_DIR"
 [ -f "$LEDGER" ] || { echo "Missing $LEDGER" >&2; exit 2; }
 
 if ! git remote get-url upstream >/dev/null 2>&1; then
-    git remote add upstream "https://github.com/$UPSTREAM_REPO.git"
+    git remote add upstream "https://github.com/$UPSTREAM_REPO.git" || { echo "git remote add failed" >&2; exit 2; }
 fi
-git config remote.upstream.tagOpt --no-tags
+git config remote.upstream.tagOpt --no-tags || { echo "git config failed" >&2; exit 2; }
 git fetch --quiet --no-tags upstream main || { echo "git fetch upstream failed" >&2; exit 2; }
 
 SYNC_POINT="$(sed -n 's/^<!-- sync-point: \([0-9a-f]\{7,40\}\) -->$/\1/p' "$LEDGER" | head -1)"
@@ -40,6 +41,7 @@ in_ledger() {
 }
 
 pending=0
+setup_error=0
 echo "Sync point: $(git log -1 --format='%h %ad %s' --date=short "$SYNC_POINT")"
 echo
 echo "== Upstream commits after the sync point"
@@ -62,7 +64,7 @@ echo
 echo "== Open upstream PRs"
 if ! command -v gh >/dev/null 2>&1; then
     echo "   gh (GitHub CLI) not installed: list them at https://github.com/$UPSTREAM_REPO/pulls"
-    pending=1
+    setup_error=1
 else
     if ! prs="$(gh pr list -R "$UPSTREAM_REPO" --state open --limit 200 \
         --json number,headRefOid,updatedAt,title \
@@ -93,25 +95,25 @@ else
 fi
 
 echo
-echo "== Backlog in the ledger (deferred / still to port; not counted as new)"
-backlog="$(grep -E '^\| ' "$LEDGER" | grep -E '\| (deferred|partial) \|' | grep -iE '\| deferred \||still to port|deferred and needs' || true)"
+echo "== Backlog (open rows of the ledger's Backlog table; not counted as new)"
+backlog="$(grep -E '^\| B[0-9]+ \|' "$LEDGER" | grep -E '\| open \|$' || true)"
 if [ -z "$backlog" ]; then
     echo "   none"
 else
-    while IFS= read -r row; do
-        id="$(printf '%s' "$row" | awk -F'|' '{ gsub(/ /, "", $2); print $2 }')"
-        title="$(printf '%s' "$row" | awk -F'|' '{ sub(/^ +/, "", $5); sub(/ +$/, "", $5); print $5 }')"
-        verdict="$(printf '%s' "$row" | awk -F'|' '{ gsub(/ /, "", $6); print $6 }')"
-        # Commit rows have Date/Subject/Verdict in columns 3/4/5 instead.
-        if [[ "$id" != \#* ]]; then
-            title="$(printf '%s' "$row" | awk -F'|' '{ sub(/^ +/, "", $4); sub(/ +$/, "", $4); print $4 }')"
-            verdict="$(printf '%s' "$row" | awk -F'|' '{ gsub(/ /, "", $5); print $5 }')"
-        fi
-        printf '   %-9s %-8s %s\n' "$verdict" "$id" "$title"
+    while IFS='|' read -r _ id ref kind what _; do
+        id="${id// /}"
+        ref="$(echo "$ref" | sed 's/^ *//; s/ *$//')"
+        kind="$(echo "$kind" | sed 's/^ *//; s/ *$//')"
+        what="$(echo "$what" | sed 's/^ *//; s/ *$//')"
+        printf '   %-3s %-15s %-19s %s\n' "$id" "$ref" "$kind" "$what"
     done <<< "$backlog"
 fi
 
 echo
+if [ "$setup_error" -ne 0 ]; then
+    echo "Could not check everything (see above)." >&2
+    exit 2
+fi
 if [ "$pending" -eq 0 ]; then
     echo "Nothing new to triage (the backlog above still needs owner decisions or ports)."
     exit 0

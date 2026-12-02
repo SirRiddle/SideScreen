@@ -3,13 +3,23 @@ name: Build macOS
 on:
   push:
     branches: [main]
+  # Manual run, e.g. on the Intel runner when GitHub has no macOS arm64
+  # capacity (the job is cancelled with "not acquired by Runner of type hosted").
   workflow_dispatch:
+    inputs:
+      mac_runner:
+        description: 'Runner for the macOS build. Same macOS 15 image and Xcode; the app is Universal either way.'
+        type: choice
+        options:
+          - macos-15
+          - macos-15-intel
+        default: macos-15
   pull_request:
     branches: [main]
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ${{ inputs.mac_runner || 'macos-15' }}
     steps:
       - uses: actions/checkout@v7
 

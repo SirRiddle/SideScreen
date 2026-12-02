@@ -30,7 +30,7 @@ cd AndroidClient && ./gradlew :app:testDebugUnitTest   # JUnit4 unit tests
 ./scripts/bump-version.sh [major|minor|patch]  # edits ONLY VERSION; gradle + scripts read it at build time
 ```
 
-CI: `.github/workflows/build-mac.yml` (macos-15, universal build + swift test + swiftlint --strict), `build-android.yml` (JDK 17, assembleDebug + unit tests + ktlint), `release.yml` (on numeric tags).
+CI: `.github/workflows/build-mac.yml` (macos-15, universal build + swift test + swiftlint --strict; when GitHub has no arm64 capacity the job is cancelled "not acquired by Runner": dispatch it with `mac_runner=macos-15-intel`, as `release.yml` allows too), `build-android.yml` (JDK 17, assembleDebug + unit tests + ktlint), `release.yml` (on numeric tags).
 
 ## Architecture
 

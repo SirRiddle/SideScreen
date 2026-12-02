@@ -142,4 +142,7 @@ carry `-x`, so `git log --grep 'cherry picked from'` lists them. Deliberately no
 8. **Push:**
    - Push the branch by name (`git push origin sync/…`). Never use `--tags` or `--follow-tags`.
    - Open a PR on the fork (CI runs on PRs to `main`) and merge it with a merge commit once CI is green.
+   - If the macOS job is cancelled with "not acquired by Runner of type hosted" (no arm64 capacity), run
+     `gh workflow run build-mac.yml -R SirRiddle/SideScreen --ref <branch> -f mac_runner=macos-15-intel`.
+     It uses the same macOS 15 image and Xcode.
    - Releasing (`scripts/bump-version.sh`, `scripts/release.sh`) is a separate step for the owner to decide.

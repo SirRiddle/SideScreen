@@ -62,6 +62,7 @@ its status to `done <fork commit>` or `dropped <reason>`. Keep `|` out of the ce
 | B6 | #43 7434528 | port | Port-field draft commit: Start could read a stale port, and port 0 was accepted. | open |
 | B7 | #43 d585b60 | check, then port | Background server teardown. First measure whether the fork's sender pacing already keeps `stop()`'s main-thread drain short. | open |
 | B8 | fork (from #126) | fix | Release the encode gate on VideoToolbox drops or errors without waiting 250 ms. Needs per-submission IDs, and an unreadable encoded frame needs a keyframe. | open |
+| B9 | fork (found in CI) | check, then fix | On `macos-15-intel`, `testSliderDragWhileStreamingKeepsEncoding` produced no encoded output after the drag on the sync branch (46852014953) and on a `main` baseline with only the runner-selection change (46855212137). The sync-branch log shows repeated HEVC callback errors (`-12902`). The test requests 1000–4980 Mbps and changes quality during the drag. The encoder caps the average-bitrate value passed to VideoToolbox at `Int32.max` bps. On a physical Intel Mac, check whether HEVC keeps producing frames when Settings "Max" (2147 Mbps) is selected during streaming. If it reproduces, isolate the trigger before choosing a bitrate cap or fallback. | open |
 
 ## Review log
 
@@ -126,10 +127,14 @@ carry `-x`, so `git log --grep 'cherry picked from'` lists them. Deliberately no
      upstream PR #N (<sha>)" and list how the port differs.
    - For a partial pick: `git cherry-pick -x -n`, drop the unwanted hunks, and put `(cherry picked from commit <sha>, partial)` in the message.
 5. **Verify:**
-   - Mac: `swift build`, `swift test` and `swiftlint lint --strict`. These need full Xcode, because the
+   - Mac: `swift build`, `swift test` and `swiftlint lint --strict`. Build and test need full Xcode, because the
      Command Line Tools lack the SwiftUI macro plugin and XCTest. On a machine with only the CLT, type-check a
      scratch copy with `@State` replaced by a `typealias LegacyState = SwiftUI.State` shim, and let fork CI run
-     the tests and lint.
+     the tests. On a Mac with only the Command Line Tools, unzip `portable_swiftlint.zip` from the SwiftLint 0.65.1
+     release into a scratch directory. From `MacHost/`, run
+     `TOOLCHAIN_DIR=/Library/Developer/CommandLineTools "/path/to/scratch/swiftlint" lint --config .swiftlint.yml --strict`,
+     replacing `/path/to/scratch` with the extraction directory. CI installs SwiftLint through Homebrew, so its
+     version can differ.
    - Android (JDK 17, e.g. Android Studio's JBR): `./gradlew assembleDebug :app:testDebugUnitTest`, plus ktlint.
 6. **Review before pushing:** a separate reviewer reads `main..HEAD`, by default T3 `delegate_task` with provider
    `codex`, model `gpt-6.2-sol`, `reasoningEffort: high`, role `review`.
@@ -144,5 +149,8 @@ carry `-x`, so `git log --grep 'cherry picked from'` lists them. Deliberately no
    - Open a PR on the fork (CI runs on PRs to `main`) and merge it with a merge commit once CI is green.
    - If the macOS job is cancelled with "not acquired by Runner of type hosted" (no arm64 capacity), run
      `gh workflow run build-mac.yml -R SirRiddle/SideScreen --ref <branch> -f mac_runner=macos-15-intel`.
-     It uses the same macOS 15 image and Xcode.
+     This runs on GitHub's Intel macOS 15 image. Runs `46852014953` and `46855212137` passed the universal build
+     and failed at Test on `testSliderDragWhileStreamingKeepsEncoding` (B9). Lint, packaging, signing, and DMG
+     creation were skipped. Use the manual Intel run for diagnosis. Rerun the arm64 PR workflow when capacity
+     returns and wait for green PR CI before merging. `release.yml` omits `swift test`.
    - Releasing (`scripts/bump-version.sh`, `scripts/release.sh`) is a separate step for the owner to decide.

@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       mac_runner:
-        description: 'Runner for the macOS build. Same macOS 15 image and Xcode; the app is Universal either way.'
+        description: 'Runner for the macOS build: arm64 (default) or Intel. Both are macOS 15 images, not identical ones; the app is Universal either way.'
         type: choice
         options:
           - macos-15

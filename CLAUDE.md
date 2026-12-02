@@ -32,6 +32,8 @@ cd AndroidClient && ./gradlew :app:testDebugUnitTest   # JUnit4 unit tests
 
 CI: `.github/workflows/build-mac.yml` (macos-15, universal build + swift test + swiftlint --strict; when GitHub has no arm64 capacity the job is cancelled "not acquired by Runner": dispatch it with `mac_runner=macos-15-intel`, as `release.yml` allows too), `build-android.yml` (JDK 17, assembleDebug + unit tests + ktlint), `release.yml` (on numeric tags).
 
+On `macos-15-intel`, `testSliderDragWhileStreamingKeepsEncoding` failed on the sync branch and on a `main` baseline with only the runner-selection change (backlog B9 in `UPSTREAM_SYNC.md`). Both runs passed the universal build and skipped Lint and packaging after Test failed. Wait for green PR CI before merging.
+
 ## Architecture
 
 ```

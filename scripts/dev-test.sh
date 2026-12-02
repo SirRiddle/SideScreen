@@ -36,14 +36,16 @@ echo "  OK (${IDENTITY:-ad-hoc})"
 echo "[3/5] Building Android..."
 cd "$ROOT_DIR/AndroidClient"
 export JAVA_HOME="${JAVA_HOME:-/Applications/Android Studio.app/Contents/jbr/Contents/Home}"
-./gradlew assembleDebug -q
+source "$ROOT_DIR/scripts/android_signing_env.sh"
+sidescreen_assemble_debug -q
 APK="$ROOT_DIR/AndroidClient/app/build/outputs/apk/debug/app-debug.apk"
 echo "  OK"
 
 # 4. Install APK on device
 echo "[4/5] Installing APK..."
 if adb devices | grep -q "device$"; then
-    adb install -r "$APK" 2>&1 | tail -1
+    # No `| tail`: a rejected install (e.g. a signature mismatch) must stop the script.
+    adb install -r "$APK"
 else
     echo "  No device connected, skipping install"
 fi

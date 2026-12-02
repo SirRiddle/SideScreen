@@ -57,7 +57,8 @@ echo ""
 # Build Android app
 echo "📦 Building Android app..."
 cd AndroidClient
-./gradlew assembleDebug
+source "$ROOT_DIR/scripts/android_signing_env.sh"
+sidescreen_assemble_debug
 cd "$ROOT_DIR"
 echo "  ✓ Android app built"
 echo ""

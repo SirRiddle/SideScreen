@@ -7,11 +7,9 @@ APK_PATH="$ROOT_DIR/AndroidClient/app/build/outputs/apk/debug/app-debug.apk"
 
 echo "📱 Installing Android app..."
 
-# Check if APK exists
-if [ ! -f "$APK_PATH" ]; then
-    echo "❌ APK not found. Building first..."
-    "$SCRIPT_DIR/build_android.sh"
-fi
+# Always rebuild: an older APK may carry another signature (debug vs release
+# key), which the tablet would refuse as an update.
+"$SCRIPT_DIR/build_android.sh"
 
 # Check ADB connection
 if ! adb devices | grep -q "device$"; then

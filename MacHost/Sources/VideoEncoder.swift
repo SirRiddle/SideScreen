@@ -275,10 +275,9 @@ class VideoEncoder {
             infoFlagsOut: nil
         )
         if status != noErr {
-            // A rejected submission gets no output callback (e.g. -12903 on an
-            // invalidated session; Chromium's VideoToolbox encoder relies on the
-            // same), so the refcon is still ours to free.
-            refconValue.deallocate()
+            // Don't free refconValue here: VideoToolbox may still call the output
+            // callback for a rejected submission, which frees it (Chromium and
+            // FFmpeg both hit that double free). If no callback comes, 8 bytes leak.
             logEncoderIssue("VTCompressionSessionEncodeFrame failed: \(status)", isDrop: false)
         }
     }
@@ -314,9 +313,9 @@ class VideoEncoder {
 private let nalStartCode: [UInt8] = [0, 0, 0, 1]
 
 private let encodingOutputCallback: VTCompressionOutputCallback = { (outputCallbackRefCon, sourceFrameRefCon, status, infoFlags, sampleBuffer) in
-    // Get timestamp for frame age tracking. The callback runs once for every
-    // frame VideoToolbox accepted, so the refcon is freed here on every path,
-    // including errors and drops (it used to leak on those). A failed or
+    // Get timestamp for frame age tracking. The callback owns the refcon: it is
+    // freed here on every path, including errors and drops (it used to leak on
+    // those), and nowhere else. A failed or
     // dropped frame still holds the capture-side encode gate until its 250 ms
     // timeout, as before: releasing it early needs per-submission IDs.
     let timestamp: UInt64

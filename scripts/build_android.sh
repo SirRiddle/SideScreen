@@ -8,7 +8,7 @@ echo "🔨 Building Android Client..."
 cd "$ROOT_DIR/AndroidClient"
 
 # Set JAVA_HOME for Android Studio's bundled JDK
-export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
+export JAVA_HOME="${JAVA_HOME:-/Applications/Android Studio.app/Contents/jbr/Contents/Home}"
 
 # Check if Java is available
 if [ ! -d "$JAVA_HOME" ]; then
@@ -17,7 +17,8 @@ if [ ! -d "$JAVA_HOME" ]; then
     exit 1
 fi
 
-./gradlew assembleDebug
+source "$ROOT_DIR/scripts/android_signing_env.sh"
+sidescreen_assemble_debug
 
 echo ""
 echo "✅ Build successful!"

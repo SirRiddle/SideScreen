@@ -37,6 +37,15 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Local builds sign like releases when the fork key is exported
+            // (scripts/android_signing_env.sh), so a tablet running a release takes
+            // a local build as an update and back, with no uninstall. CI's
+            // assembleDebug has no key and keeps the debug key.
+            if (releaseKeystore != null) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+        }
         release {
             // R8: shrink + obfuscate (upstream #86). Debug builds never run it, so
             // verify a release APK on a device after dependency changes.

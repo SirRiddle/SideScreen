@@ -34,18 +34,30 @@ fork rules, e.g. the wire invariants in `CLAUDE.md`).
 |---|---|---|---|---|---|---|
 | #128 | bf630f7 | 2026-12-02 | feat(mac): x264 fallback when there is no hardware H.264 encoder | deferred | — | A feature, not a fix. It loads GPL-2.0 libx264 at runtime, adds a new C target and needs `brew install x264` on the build machine and the user's Mac. It only helps Macs without a hardware H.264 encoder (Hackintosh, some old Intel). Revisit if a user hits it. |
 | #127 | e8f6270 | 2026-12-02 | feat(android): support Android 5.1+ (minSdk 22) | deferred | — | Scope decision (minSdk 26 → 22). Its Mac-side `adb reverse --list` workaround matters only for Android < 6 devices. |
-| #126 | 24d973e | 2026-12-02 | fix(mac): log VideoToolbox encoder failures | adapted | 96a1e05 | Per-session budgets on the encoder lock (errors and drops separate). Also frees the frame refcon on error and drop paths. |
-| #125 | 485765d | 2026-12-02 | fix(mac): auto-start in USB mode waits for a device | adapted | 286d366 | Polls the status the 2 s refresh already keeps (no `adb` on the main actor). Leaving USB mode or a manual start ends the wait. Without adb, auto-start goes ahead after 8 s. |
+| #126 | 24d973e | 2026-12-02 | fix(mac): log VideoToolbox encoder failures | adapted | 96a1e05, 40f3161 | Per-session budgets on the encoder lock (errors and drops separate). Failed and dropped frames now free their refcon and release the fork's encode gate at once, instead of after its 250 ms timeout. |
+| #125 | 485765d | 2026-12-02 | fix(mac): auto-start in USB mode waits for a device | adapted | 286d366, 97136c2 | Polls the status the 2 s refresh already keeps (no `adb` on the main actor). Leaving USB mode, a manual start or turning auto-start off ends the wait. Without adb, auto-start goes ahead after 8 s. If adb hangs, it keeps waiting. |
 | #124 | bd5c775 | 2026-12-02 | fix(android): enable MediaTek low-latency decode mode | taken | e936fe9 | Vendor key, ignored by non-MediaTek decoders. Measured only on Android 5.1 MediaTek; not yet verified on API 26–28 MediaTek devices. |
-| #122 | 9df27fe | 2026-12-02 | fix(android): bind the wireless socket to WiFi only when the Mac is on its subnet | taken | b10bee5 | Fixes Macs reached over a VPN (upstream issue #121) and a Mac joined to the tablet's own hotspot. |
+| #122 | 9df27fe | 2026-12-02 | fix(android): bind the wireless socket to WiFi only when the Mac is on its subnet | adapted | b10bee5, fdc6c59 | Taken as is, then extended. Longest prefix wins against VPN routes (`WifiBindPolicy`); a WiFi network without internet counts; the host is resolved once. Fixes Macs reached over a VPN (upstream issue #121) and a Mac joined to the tablet's own hotspot. |
 | #80 | 42d0451 | 2026-11-11 | fix(mac): select USB devices and show ADB errors | partial | dd193c4 | Device parsing and hints ported; the device picker was not. |
 | #68 | 7e43579 | 2026-11-11 | fix: keep the stream alive across keyboard and dark-theme configuration changes | covered | 04e5917 | The fork's `configChanges` includes `keyboard`, `navigation` and `uiMode`. |
-| #63 | 4d01dcc | 2026-12-02 | feat(mac): register a HiDPI mode ladder so macOS offers scaling | taken | 9bff37b, d43f06a | The ladder was merged at `0ca505b` (identical to the rebased `645d7df`). The later `4d01dcc` fix (follow System Settings mode changes) came in this sync as d43f06a. |
+| #63 | 4d01dcc | 2026-12-02 | feat(mac): register a HiDPI mode ladder so macOS offers scaling | partial | 9bff37b | The ladder was merged at `0ca505b` (identical to the rebased `645d7df`). **The follow-up `4d01dcc` is deferred and needs a rework** (it follows scaling changed in System Settings mid-stream, fixing letterboxing on off-aspect rungs and a stale desktop size). Ported as is, the review found three problems. (1) It sends display config to a client still in the handshake; it must wait for `connectionReady` and run on the server queue. (2) It triggers `rebuildEncoder`/`restartStream` mid-stream, where a superseded restart can stop the newer stream, the encoder is swapped before capture quiesces, and the CGDisplayStream fallback isn't resized. (3) Type 13 reverts to the configured resolution on reconnect. |
 | #58 | 0213caf | 2026-11-11 | feat(android): add responsive landscape settings dialog | taken | 9b69d68 | |
 | #51 | 76247b7 | 2026-11-11 | feat(mac): Pen / Draw Mode — single pointer draws instead of scrolling | taken | 0955576 | |
 | #46 | fc33837 | 2026-11-11 | fix(mac): release remote drag during touch teardown | taken | 52794a4 | |
-| #43 | 7434528 | 2026-11-11 | fix: restore tablet cursor after display sleep/wake | covered | 4fe0ac3 | The parts unique to this PR were already in the fork (upstream #42 port). |
+| #43 | 7434528 | 2026-12-02 | fix: restore tablet cursor after display sleep/wake | partial | 4fe0ac3 | The cursor/SCStream wake fix is in the fork (upstream #42 port). **Still to port:** `7434528` port-field draft commit (Start could read a stale port; port 0 accepted) and `d585b60` background server teardown (Stop drains `frameQueue`/`receiveQueue` on the main thread). The 2026-11-11 note "unique parts already in" was wrong about these two. Its other commits overlap fork work (ADBLocator, #80 hints) and weren't re-checked line by line. |
 | #33 | 2e28c9e | 2026-11-11 | Add stylus pressure, tilt, and hover support | rejected | — | Adds a payload to an existing message type (touch) without advert+ack negotiation, which breaks wire invariant 3. |
+
+## Review log
+
+Each sync branch is reviewed before it is pushed (runbook step 6).
+
+- **2026-12-02, `sync/upstream-1.2.1`.** Reviewed by codex `gpt-6.2-sol` (high), 9 findings.
+  - Fixed: encode-gate stall and refcon leak (40f3161), auto-start wait staying armed after the toggle went off
+    (97136c2), VPN routes more specific than the WiFi subnet and a double DNS lookup (fdc6c59), and the
+    upstream-check exit codes and SHA matching (3fb3dcc).
+  - Ledger corrected for #43.
+  - The #63 follow-up was dropped from the branch and deferred; three of the findings were about it.
+  - Accepted: a hung adb keeps the USB auto-start waiting.
 
 ## Earlier syncs (before `73b8067`)
 

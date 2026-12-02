@@ -13,9 +13,9 @@ Synced with upstream 1.2.1 plus the bug fixes from open upstream pull requests. 
 
 ### Fixed
 - **Mac: auto-start in USB mode waits for the tablet** (upstream #125). With Launch at Login and auto-start on, the app no longer creates an empty virtual display, which the cursor could wander onto, before a tablet is plugged in. It starts as soon as a tablet is ready for USB. Starting by hand, or switching to WiFi, ends the wait.
-- **Mac: changing the scaling in System Settings while streaming** (upstream #63 follow-up). Modes with a different shape no longer letterbox the picture, and the tablet shows the resolution actually in use.
 - **Mac: encoder failures show up in the log** (upstream #126). A black tablet caused by VideoToolbox rejecting a setting now leaves the reason in `/tmp/sidescreen.log`.
-- **Android: WiFi connections over a VPN or the tablet's own hotspot** (upstream #122). The connection is tied to the WiFi network only when the Mac is on that network, so a Mac reached over Tailscale or another VPN, or a Mac joined to the tablet's hotspot, can be reached.
+- **Mac: a frame the encoder drops no longer stalls the next one.** The next frame used to wait up to 250 ms, a visible hitch at 120 Hz.
+- **Android: WiFi connections over a VPN or the tablet's own hotspot** (upstream #122). The connection is tied to the WiFi network only when the Mac is on that network, so a Mac reached over Tailscale or another VPN, or a Mac joined to the tablet's hotspot, can be reached. A Mac on a WiFi network without internet is also reached while mobile data is on.
 - **Android: the in-stream Settings scrolls to its end on small screens** (upstream 1.2.0).
 - Android: a portrait screen is no longer required to install the app (upstream 1.2.0).
 

@@ -34,7 +34,7 @@ fork rules, e.g. the wire invariants in `CLAUDE.md`).
 |---|---|---|---|---|---|---|
 | #128 | bf630f7 | 2026-12-02 | feat(mac): x264 fallback when there is no hardware H.264 encoder | deferred | — | A feature, not a fix. It loads GPL-2.0 libx264 at runtime, adds a new C target and needs `brew install x264` on the build machine and the user's Mac. It only helps Macs without a hardware H.264 encoder (Hackintosh, some old Intel). Revisit if a user hits it. |
 | #127 | e8f6270 | 2026-12-02 | feat(android): support Android 5.1+ (minSdk 22) | deferred | — | Scope decision (minSdk 26 → 22). Its Mac-side `adb reverse --list` workaround matters only for Android < 6 devices. |
-| #126 | 24d973e | 2026-12-02 | fix(mac): log VideoToolbox encoder failures | adapted | 96a1e05, 40f3161, 8c7b07b | Per-session budgets on the encoder lock (errors and drops separate). Failed and dropped frames free their refcon. An early release of the encode gate on drops was tried and reverted (backlog B8). |
+| #126 | 24d973e | 2026-12-02 | fix(mac): log VideoToolbox encoder failures | adapted | 96a1e05, 40f3161, 8c7b07b | Per-session budgets on the encoder lock (errors and drops separate). The output callback frees the refcon on error and drop paths too. A rejected submission's refcon is not freed at the call site, because VideoToolbox may still call back. An early release of the encode gate on drops was tried and reverted (backlog B8). |
 | #125 | 485765d | 2026-12-02 | fix(mac): auto-start in USB mode waits for a device | adapted | 286d366, 97136c2, 4ba8707 | Polls the status the 2 s refresh already keeps (no `adb` on the main actor). Leaving USB mode, a manual start or turning auto-start off ends the wait. Without adb, auto-start goes ahead after 8 s. If adb hangs, it keeps waiting. |
 | #124 | bd5c775 | 2026-12-02 | fix(android): enable MediaTek low-latency decode mode | taken | e936fe9 | Vendor key, ignored by non-MediaTek decoders. Measured only on Android 5.1 MediaTek; not yet verified on API 26–28 MediaTek devices. |
 | #122 | 9df27fe | 2026-12-02 | fix(android): bind the wireless socket to WiFi only when the Mac is on its subnet | adapted | b10bee5, fdc6c59, 34e0302 | Taken as is, then extended. Longest prefix wins against VPN routes (`WifiBindPolicy`); a tie goes to WiFi, as the fork always did. A WiFi network without internet counts, the host is resolved once, and if an always-on VPN rejects the bind the socket falls back to default routing. Fixes Macs reached over a VPN (upstream issue #121) and a Mac joined to the tablet's own hotspot. |
@@ -81,6 +81,10 @@ Each sync branch is reviewed before it is pushed (runbook step 6).
   - The check script reads an explicit backlog table and maps every setup error to exit 2.
   - Accepted: an equal-prefix VPN route ties to WiFi. That is ambiguous either way and matches the fork's earlier
     behaviour.
+- **2026-12-02, final pass** (codex `gpt-6.2-sol`, high).
+  - Blocker fixed: freeing the refcon when `VTCompressionSessionEncodeFrame` returns an error could double-free,
+    since VideoToolbox may still call back (Chromium and FFmpeg handle this). Only the callback frees it now.
+  - The script exits 2 when `upstream/main` is missing after the fetch.
 
 ## Earlier syncs (before `73b8067`)
 

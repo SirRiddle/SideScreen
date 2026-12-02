@@ -24,6 +24,10 @@ if ! git remote get-url upstream >/dev/null 2>&1; then
 fi
 git config remote.upstream.tagOpt --no-tags || { echo "git config failed" >&2; exit 2; }
 git fetch --quiet --no-tags upstream main || { echo "git fetch upstream failed" >&2; exit 2; }
+git rev-parse --verify --quiet upstream/main >/dev/null || {
+    echo "upstream/main missing after fetch (check remote.upstream.fetch)" >&2
+    exit 2
+}
 
 SYNC_POINT="$(sed -n 's/^<!-- sync-point: \([0-9a-f]\{7,40\}\) -->$/\1/p' "$LEDGER" | head -1)"
 [ -n "$SYNC_POINT" ] || { echo "No <!-- sync-point: <sha> --> marker in $LEDGER" >&2; exit 2; }
@@ -97,9 +101,11 @@ fi
 echo
 echo "== Backlog (open rows of the ledger's Backlog table; not counted as new)"
 backlog="$(grep -E '^\| B[0-9]+ \|' "$LEDGER" | grep -E '\| open \|$' || true)"
+backlog_open=0
 if [ -z "$backlog" ]; then
     echo "   none"
 else
+    backlog_open=1
     while IFS='|' read -r _ id ref kind what _; do
         id="${id// /}"
         ref="$(echo "$ref" | sed 's/^ *//; s/ *$//')"
@@ -115,7 +121,11 @@ if [ "$setup_error" -ne 0 ]; then
     exit 2
 fi
 if [ "$pending" -eq 0 ]; then
-    echo "Nothing new to triage (the backlog above still needs owner decisions or ports)."
+    if [ "$backlog_open" -eq 1 ]; then
+        echo "Nothing new to triage (the backlog above still needs owner decisions or ports)."
+    else
+        echo "Nothing new to triage."
+    fi
     exit 0
 fi
 echo "Triage the NEW / CHANGED items and record them in UPSTREAM_SYNC.md (runbook at its end)."

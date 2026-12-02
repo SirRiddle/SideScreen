@@ -29,10 +29,6 @@ class VideoEncoder {
 
     private var compressionSession: VTCompressionSession?
     var onEncodedFrame: ((Data, UInt64, Bool) -> Void)?  // data, timestamp, isKeyframe
-    /// A submitted frame produced no output (rejected, failed or dropped by
-    /// VideoToolbox). Lets the capture-side encode gate move on at once
-    /// instead of waiting out its 250 ms timeout.
-    var onFrameDropped: (() -> Void)?
     private var width: Int
     private var height: Int
     let codec: StreamCodec
@@ -280,10 +276,10 @@ class VideoEncoder {
         )
         if status != noErr {
             // A rejected submission gets no output callback (e.g. -12903 on an
-            // invalidated session), so the refcon is still ours to free.
+            // invalidated session; Chromium's VideoToolbox encoder relies on the
+            // same), so the refcon is still ours to free.
             refconValue.deallocate()
             logEncoderIssue("VTCompressionSessionEncodeFrame failed: \(status)", isDrop: false)
-            onFrameDropped?()
         }
     }
 
@@ -320,7 +316,9 @@ private let nalStartCode: [UInt8] = [0, 0, 0, 1]
 private let encodingOutputCallback: VTCompressionOutputCallback = { (outputCallbackRefCon, sourceFrameRefCon, status, infoFlags, sampleBuffer) in
     // Get timestamp for frame age tracking. The callback runs once for every
     // frame VideoToolbox accepted, so the refcon is freed here on every path,
-    // including errors and drops (it used to leak on those).
+    // including errors and drops (it used to leak on those). A failed or
+    // dropped frame still holds the capture-side encode gate until its 250 ms
+    // timeout, as before: releasing it early needs per-submission IDs.
     let timestamp: UInt64
     if let frameRefcon = sourceFrameRefCon {
         timestamp = frameRefcon.load(as: UInt64.self)
@@ -338,15 +336,11 @@ private let encodingOutputCallback: VTCompressionOutputCallback = { (outputCallb
         } else {
             encoder.logEncoderIssue("frame dropped by encoder (info flags \(infoFlags.rawValue))", isDrop: true)
         }
-        encoder.onFrameDropped?()
         return
     }
 
     // Extract encoded data
-    guard let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else {
-        encoder.onFrameDropped?()
-        return
-    }
+    guard let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
 
     var lengthAtOffset: Int = 0
     var totalLength: Int = 0
@@ -362,7 +356,6 @@ private let encodingOutputCallback: VTCompressionOutputCallback = { (outputCallb
 
     guard statusCode == kCMBlockBufferNoErr,
           let dataPointer = dataPointer else {
-        encoder.onFrameDropped?()
         return
     }
 

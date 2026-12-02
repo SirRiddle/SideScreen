@@ -15,6 +15,9 @@ class VideoEncoder {
         /// Latest settings not yet applied. Non-nil means an apply pass is
         /// already queued, so a burst of slider steps applies only the last one.
         var pendingSettings: Settings?
+        /// Encoder errors / dropped frames logged for the current session.
+        var loggedErrors = 0
+        var loggedDrops = 0
     }
 
     /// Serializes every use of `compressionSession`. Frames arrive on the
@@ -146,6 +149,10 @@ class VideoEncoder {
         }
 
         compressionSession = session
+        stateLock.withLock { state in
+            state.loggedErrors = 0
+            state.loggedDrops = 0
+        }
 
         // Ultra-low latency config for real-time streaming
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
@@ -258,7 +265,7 @@ class VideoEncoder {
             ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
             : nil
 
-        VTCompressionSessionEncodeFrame(
+        let status = VTCompressionSessionEncodeFrame(
             session,
             imageBuffer: pixelBuffer,
             presentationTimeStamp: presentationTimeStamp,
@@ -267,6 +274,28 @@ class VideoEncoder {
             sourceFrameRefcon: refconValue,
             infoFlagsOut: nil
         )
+        if status != noErr {
+            logEncoderIssue("VTCompressionSessionEncodeFrame failed: \(status)", isDrop: false)
+        }
+    }
+
+    /// VideoToolbox failures used to vanish silently, leaving a black tablet
+    /// and a clean log (upstream #126). Log the first few per session; errors
+    /// and frames the encoder dropped have separate budgets, so a burst of
+    /// real-time drops can't hide a later error.
+    fileprivate func logEncoderIssue(_ message: String, isDrop: Bool) {
+        let count = stateLock.withLock { state -> Int in
+            if isDrop {
+                state.loggedDrops += 1
+                return state.loggedDrops
+            }
+            state.loggedErrors += 1
+            return state.loggedErrors
+        }
+        let limit = isDrop ? 5 : 20
+        guard count <= limit else { return }
+        let suffix = count == limit ? " (further \(isDrop ? "drops" : "errors") this session not logged)" : ""
+        debugLog("⚠️ Encoder: \(message)\(suffix)")
     }
 
     deinit {
@@ -280,22 +309,28 @@ class VideoEncoder {
 // Static start code to avoid repeated allocations
 private let nalStartCode: [UInt8] = [0, 0, 0, 1]
 
-private let encodingOutputCallback: VTCompressionOutputCallback = { (outputCallbackRefCon, sourceFrameRefCon, status, _, sampleBuffer) in
-    guard status == noErr,
-          let sampleBuffer = sampleBuffer,
-          let refcon = outputCallbackRefCon else {
-        return
-    }
-
-    let encoder = Unmanaged<VideoEncoder>.fromOpaque(refcon).takeUnretainedValue()
-
-    // Get timestamp for frame age tracking
+private let encodingOutputCallback: VTCompressionOutputCallback = { (outputCallbackRefCon, sourceFrameRefCon, status, infoFlags, sampleBuffer) in
+    // Get timestamp for frame age tracking. The callback runs once for every
+    // frame submitted, so the refcon is freed here on every path, including
+    // errors and drops (it used to leak on those).
     let timestamp: UInt64
-    if let refcon = sourceFrameRefCon {
-        timestamp = refcon.load(as: UInt64.self)
-        refcon.deallocate()
+    if let frameRefcon = sourceFrameRefCon {
+        timestamp = frameRefcon.load(as: UInt64.self)
+        frameRefcon.deallocate()
     } else {
         timestamp = DispatchTime.now().uptimeNanoseconds
+    }
+
+    guard let refcon = outputCallbackRefCon else { return }
+    let encoder = Unmanaged<VideoEncoder>.fromOpaque(refcon).takeUnretainedValue()
+
+    guard status == noErr, let sampleBuffer = sampleBuffer else {
+        if status != noErr {
+            encoder.logEncoderIssue("output callback status \(status)", isDrop: false)
+        } else {
+            encoder.logEncoderIssue("frame dropped by encoder (info flags \(infoFlags.rawValue))", isDrop: true)
+        }
+        return
     }
 
     // Extract encoded data

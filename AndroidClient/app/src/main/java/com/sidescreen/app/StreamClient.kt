@@ -221,7 +221,7 @@ class StreamClient(
      */
     private fun openWirelessSocket(): Socket {
         try {
-            val sock = Socket()
+            var sock = Socket()
             sock.tcpNoDelay = true
             // Resolved once: the route check and connect() must use the same address.
             val dest = java.net.InetAddress.getByName(host)
@@ -247,7 +247,16 @@ class StreamClient(
             val bindTo = wifiNetwork
             if (bindTo != null && WifiBindPolicy.shouldBind(wifiPrefix, vpnPrefix)) {
                 Log.i(TAG, "openWirelessSocket: $host is on WiFi $bindTo's subnet (/$wifiPrefix), binding socket")
-                bindTo.bindSocket(sock)
+                try {
+                    bindTo.bindSocket(sock)
+                } catch (e: IOException) {
+                    // An always-on VPN that blocks bypass rejects the bind (EPERM). The old
+                    // code failed the connection here; default routing may still reach the Mac.
+                    Log.w(TAG, "openWirelessSocket: bind rejected (${e.message}), using default routing")
+                    sock.close()
+                    sock = Socket()
+                    sock.tcpNoDelay = true
+                }
             } else {
                 val why =
                     if (bindTo == null) "is not on a WiFi subnet" else "has a more specific VPN route (/$vpnPrefix)"

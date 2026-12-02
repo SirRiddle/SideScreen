@@ -93,8 +93,27 @@ else
 fi
 
 echo
+echo "== Backlog in the ledger (deferred / still to port; not counted as new)"
+backlog="$(grep -E '^\| ' "$LEDGER" | grep -E '\| (deferred|partial) \|' | grep -iE '\| deferred \||still to port|deferred and needs' || true)"
+if [ -z "$backlog" ]; then
+    echo "   none"
+else
+    while IFS= read -r row; do
+        id="$(printf '%s' "$row" | awk -F'|' '{ gsub(/ /, "", $2); print $2 }')"
+        title="$(printf '%s' "$row" | awk -F'|' '{ sub(/^ +/, "", $5); sub(/ +$/, "", $5); print $5 }')"
+        verdict="$(printf '%s' "$row" | awk -F'|' '{ gsub(/ /, "", $6); print $6 }')"
+        # Commit rows have Date/Subject/Verdict in columns 3/4/5 instead.
+        if [[ "$id" != \#* ]]; then
+            title="$(printf '%s' "$row" | awk -F'|' '{ sub(/^ +/, "", $4); sub(/ +$/, "", $4); print $4 }')"
+            verdict="$(printf '%s' "$row" | awk -F'|' '{ gsub(/ /, "", $5); print $5 }')"
+        fi
+        printf '   %-9s %-8s %s\n' "$verdict" "$id" "$title"
+    done <<< "$backlog"
+fi
+
+echo
 if [ "$pending" -eq 0 ]; then
-    echo "Nothing to triage."
+    echo "Nothing new to triage (the backlog above still needs owner decisions or ports)."
     exit 0
 fi
 echo "Triage the NEW / CHANGED items and record them in UPSTREAM_SYNC.md (runbook at its end)."

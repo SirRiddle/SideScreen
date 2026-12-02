@@ -20,7 +20,7 @@ Synced with upstream 1.2.1 plus the bug fixes from open upstream pull requests. 
 - Android: a portrait screen is no longer required to install the app (upstream 1.2.0).
 
 ### Changed
-- **Android: lower decode latency on MediaTek tablets** (upstream #124). The MediaTek low-latency decode mode is turned on. The PR author measured about 85 → 30 ms on an older MediaTek tablet; other decoders ignore the setting.
+- Android: MediaTek's low-latency decode mode is turned on (upstream #124). The PR author measured decode latency dropping from about 85 to 30 ms on an Android 5.1 MediaTek tablet. It hasn't been measured on the Android 8+ tablets this app supports, and other decoders ignore the setting.
 
 ---
 

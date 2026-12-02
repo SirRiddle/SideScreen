@@ -44,7 +44,7 @@ fork rules, e.g. the wire invariants in `CLAUDE.md`).
 | #58 | 0213caf | 2026-11-11 | feat(android): add responsive landscape settings dialog | taken | 9b69d68 | |
 | #51 | 76247b7 | 2026-11-11 | feat(mac): Pen / Draw Mode — single pointer draws instead of scrolling | taken | 0955576 | |
 | #46 | fc33837 | 2026-11-11 | fix(mac): release remote drag during touch teardown | taken | 52794a4 | |
-| #43 | 7434528 | 2026-12-02 | fix: restore tablet cursor after display sleep/wake | partial | 4fe0ac3 | The cursor/SCStream wake fix is in the fork (upstream #42 port). **Still to port:** `7434528` port-field draft commit (Start could read a stale port; port 0 accepted) and `d585b60` background server teardown (Stop drains `frameQueue`/`receiveQueue` on the main thread). The 2026-11-11 note "unique parts already in" was wrong about these two. Its other commits overlap fork work (ADBLocator, #80 hints) and weren't re-checked line by line. |
+| #43 | 7434528 | 2026-12-02 | fix: restore tablet cursor after display sleep/wake | partial | 4fe0ac3 | The cursor/SCStream wake fix is in the fork (upstream #42 port). **Still to port:** `7434528` port-field draft commit (Start could read a stale port; port 0 accepted). Also check `d585b60` (background server teardown): the fork's `StreamingServer.stop()` still drains `frameQueue`/`receiveQueue` on the main thread, but the fork's sender pacing (b6f3701, one frame in flight) may already keep that drain short. Measure before porting. The 2026-11-11 note "unique parts already in" was wrong about these two. Its other commits overlap fork work (ADBLocator, #80 hints) and weren't re-checked line by line. |
 | #33 | 2e28c9e | 2026-11-11 | Add stylus pressure, tilt, and hover support | rejected | — | Adds a payload to an existing message type (touch) without advert+ack negotiation, which breaks wire invariant 3. |
 
 ## Review log
@@ -78,7 +78,8 @@ carry `-x`, so `git log --grep 'cherry picked from'` lists them. Deliberately no
 
 1. **See what's new:** `scripts/upstream-check.sh`. It fetches `upstream/main` **without tags** and prints every
    commit after the sync point and every open PR, marked NEW, CHANGED or triaged. It exits 3 when there is
-   something to triage.
+   something to triage. It then lists the ledger's backlog (deferred rows and fixes still to port), which exit 0
+   doesn't cover.
    - Never fetch upstream tags. Upstream's `1.2.0` / `1.2.1` are different commits from the fork's, and
      `release.yml` fires on numeric tags. The script sets `remote.upstream.tagOpt --no-tags`.
 2. **Read each item:** `git show <sha>`, `gh pr view N -R tranvuongquocdat/SideScreen`, `gh pr diff N -R …`.

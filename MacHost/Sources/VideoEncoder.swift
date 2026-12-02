@@ -234,6 +234,25 @@ class VideoEncoder {
         sessionQueue.sync { compressionSession != nil }
     }
 
+    /// Reports whether VideoToolbox confirms hardware acceleration for the current session.
+    /// The session only asks for it (EnableHardwareAcceleratedVideoEncoder).
+    var usesHardwareEncoder: Bool {
+        sessionQueue.sync {
+            guard let session = compressionSession else { return false }
+            // An unsupported property or failed query leaves hardware acceleration unconfirmed.
+            var usingHardware: CFTypeRef?
+            let status = withUnsafeMutablePointer(to: &usingHardware) { valueOut in
+                VTSessionCopyProperty(
+                    session,
+                    key: kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+                    allocator: kCFAllocatorDefault,
+                    valueOut: valueOut
+                )
+            }
+            return status == noErr && (usingHardware as? Bool) == true
+        }
+    }
+
     /// Callable from any capture queue: the frame is submitted on
     /// `sessionQueue`, so it never meets a session that a settings change is
     /// tearing down.

@@ -5,8 +5,9 @@ on:
     tags:
       - '[0-9]*'
   # Manual trigger: cut or re-run the release for an existing tag without
-  # moving it, e.g. on the Intel runner when GitHub has no macOS arm64
-  # capacity (the job is cancelled with "not acquired by Runner of type hosted").
+  # moving it. The macOS job runs on GitHub's Intel runner by default, as in
+  # build-mac.yml: recent arm64 jobs failed to acquire a runner, and GitHub
+  # reported arm64 capacity constraints. The app is Universal either way.
   workflow_dispatch:
     inputs:
       tag:
@@ -14,19 +15,19 @@ on:
         required: false
         default: ''
       mac_runner:
-        description: 'Runner for the macOS build: arm64 (default) or Intel. Both are macOS 15 images, not identical ones; the app is Universal either way.'
+        description: 'Runner for the macOS build: Intel (default; arm64 runners are often unavailable) or arm64. Both are macOS 15 images, not identical ones; the app is Universal either way.'
         type: choice
         options:
-          - macos-15
           - macos-15-intel
-        default: macos-15
+          - macos-15
+        default: macos-15-intel
 
 permissions:
   contents: write
 
 jobs:
   build-mac:
-    runs-on: ${{ inputs.mac_runner || 'macos-15' }}
+    runs-on: ${{ inputs.mac_runner || 'macos-15-intel' }}
     steps:
       - uses: actions/checkout@v7
         with:

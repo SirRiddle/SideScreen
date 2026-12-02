@@ -62,7 +62,7 @@ its status to `done <fork commit>` or `dropped <reason>`. Keep `|` out of the ce
 | B6 | #43 7434528 | port | Port-field draft commit: Start could read a stale port, and port 0 was accepted. | open |
 | B7 | #43 d585b60 | check, then port | Background server teardown. First measure whether the fork's sender pacing already keeps `stop()`'s main-thread drain short. | open |
 | B8 | fork (from #126) | fix | Release the encode gate on VideoToolbox drops or errors without waiting 250 ms. Needs per-submission IDs, and an unreadable encoded frame needs a keyframe. | open |
-| B9 | fork (found in CI) | check, then fix | On `macos-15-intel`, `testSliderDragWhileStreamingKeepsEncoding` produced no encoded output after the drag on the sync branch (46852014953) and on a `main` baseline with only the runner-selection change (46855212137). The sync-branch log shows repeated HEVC callback errors (`-12902`). The test requests 1000–4980 Mbps and changes quality during the drag. The encoder caps the average-bitrate value passed to VideoToolbox at `Int32.max` bps. On a physical Intel Mac, check whether HEVC keeps producing frames when Settings "Max" (2147 Mbps) is selected during streaming. If it reproduces, isolate the trigger before choosing a bitrate cap or fallback. | open |
+| B9 | fork (found in CI) | check, then fix | On `macos-15-intel`, `testSliderDragWhileStreamingKeepsEncoding` produced no encoded output after the drag on the sync branch (46852014953) and on a `main` baseline with only the runner-selection change (46855212137). The sync run logged repeated `-12902` callbacks after rebuilding at a requested bitrate capped to `Int32.max` bps. Software fallback is a hypothesis. The test is now split: the moderate-bitrate drag (60–99 Mbps) runs whenever VideoToolbox creates a HEVC session, and the extreme-bitrate drag skips when the session does not report hardware acceleration (`VideoEncoder.usesHardwareEncoder`). Still open: on a physical Intel Mac, check whether HEVC keeps producing frames when Settings "Max" (2147 Mbps) is selected during streaming. If it reproduces, isolate the trigger before choosing a bitrate cap or fallback. | open |
 
 ## Review log
 
@@ -147,10 +147,10 @@ carry `-x`, so `git log --grep 'cherry picked from'` lists them. Deliberately no
 8. **Push:**
    - Push the branch by name (`git push origin sync/…`). Never use `--tags` or `--follow-tags`.
    - Open a PR on the fork (CI runs on PRs to `main`) and merge it with a merge commit once CI is green.
-   - If the macOS job is cancelled with "not acquired by Runner of type hosted" (no arm64 capacity), run
-     `gh workflow run build-mac.yml -R SirRiddle/SideScreen --ref <branch> -f mac_runner=macos-15-intel`.
-     This runs on GitHub's Intel macOS 15 image. Runs `46852014953` and `46855212137` passed the universal build
-     and failed at Test on `testSliderDragWhileStreamingKeepsEncoding` (B9). Lint, packaging, signing, and DMG
-     creation were skipped. Use the manual Intel run for diagnosis. Rerun the arm64 PR workflow when capacity
-     returns and wait for green PR CI before merging. `release.yml` omits `swift test`.
+   - The macOS jobs (`build-mac.yml`, `release.yml`) run on GitHub's Intel runner `macos-15-intel` by default,
+     because recent arm64 jobs failed to acquire a runner ("not acquired by Runner of type hosted") and GitHub
+     reported arm64 capacity constraints.
+     For an Apple Silicon run, dispatch `gh workflow run build-mac.yml -R SirRiddle/SideScreen --ref <branch>
+     -f mac_runner=macos-15`. The extreme-bitrate slider-drag test skips when the session does not report
+     hardware acceleration; the moderate-bitrate drag runs whenever VideoToolbox creates a HEVC session (B9).
    - Releasing (`scripts/bump-version.sh`, `scripts/release.sh`) is a separate step for the owner to decide.

@@ -570,6 +570,9 @@ class ScreenCapture {
             server?.sendFrame(data, timestamp: timestamp, isKeyframe: isKeyframe)
             self?.encoderDidFinishFrame()
         }
+        encoder?.onFrameDropped = { [weak self] in
+            self?.encoderDidFinishFrame()
+        }
         // Apply any keyframe request that arrived before the encoder existed
         let shouldForceInitialKeyframe = keyframeRequestLock.withLock { state -> Bool in
             guard state.pendingEncoderCreationRequest else { return false }
@@ -911,6 +914,9 @@ class ScreenCapture {
         let newEncoder = VideoEncoder(width: width, height: height, codec: codec, bitrateMbps: currentBitrateMbps, quality: currentQuality, gamingBoost: currentGamingBoost, frameRate: currentFrameRate, bitrateFloorMbps: currentBitrateFloorMbps)
         newEncoder.onEncodedFrame = { [weak server, weak self] data, timestamp, isKeyframe in
             server?.sendFrame(data, timestamp: timestamp, isKeyframe: isKeyframe)
+            self?.encoderDidFinishFrame()
+        }
+        newEncoder.onFrameDropped = { [weak self] in
             self?.encoderDidFinishFrame()
         }
         newEncoder.requestKeyframe()

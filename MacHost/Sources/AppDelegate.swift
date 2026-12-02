@@ -208,7 +208,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             try? await Task.sleep(nanoseconds: 1_000_000_000)
         }
-        return !(settings.isRunning || isStartingServer)
+        // The toggle may have gone off, or Start been clicked, during the last sleep.
+        return !(settings.isRunning || isStartingServer) && settings.autoStartStreamingOnLaunch
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

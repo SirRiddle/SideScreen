@@ -25,6 +25,11 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleDebug
 
+      - name: Unit tests
+        run: |
+          cd AndroidClient
+          ./gradlew :app:testDebugUnitTest
+
       - name: Lint
         run: |
           cd AndroidClient

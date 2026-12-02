@@ -166,12 +166,50 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             Task {
                 await self.checkPermissions()
                 if self.settings.hasScreenRecordingPermission {
+                    guard await self.waitForUSBDeviceIfNeeded() else { return }
                     await self.startServer()
                 } else {
                     debugLog("Auto-start skipped: Screen Recording permission not granted")
                 }
             }
         }
+    }
+
+    /// Auto-start right after login usually runs before the tablet is plugged
+    /// in. In USB mode, starting then creates an empty virtual display next to
+    /// the main screen that the cursor can wander onto, so wait until a tablet
+    /// is ready for `adb reverse` (upstream #125). Reads the status the 2 s
+    /// refresh already keeps (`usbDeviceConnected` counts only ready, physical
+    /// devices), so the main actor never waits on adb itself.
+    /// Leaving USB mode ends the wait. Returns false when the user started
+    /// streaming by hand meanwhile or turned auto-start off. If adb itself
+    /// hangs, the status never turns ready and auto-start keeps waiting; USB
+    /// can't work then anyway, and Start still works by hand.
+    @MainActor
+    private func waitForUSBDeviceIfNeeded() async -> Bool {
+        let waitStarted = Date()
+        var logged = false
+        while settings.connectionMode == .usb && !settings.usbDeviceConnected {
+            if settings.isRunning || isStartingServer {
+                debugLog("Auto-start: streaming was started by hand while waiting for a USB device")
+                return false
+            }
+            if !settings.autoStartStreamingOnLaunch {
+                debugLog("Auto-start: turned off while waiting for a USB device")
+                return false
+            }
+            // Without adb, USB can't work either way: start as before instead
+            // of waiting forever. The login-shell PATH lookup runs in the
+            // background (≤ 3 s), so give it time to find adb first.
+            if !settings.adbInstalled && Date().timeIntervalSince(waitStarted) > 8 { return true }
+            if !logged {
+                debugLog("⏳ Auto-start: waiting for a USB device")
+                logged = true
+            }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+        // The toggle may have gone off, or Start been clicked, during the last sleep.
+        return !(settings.isRunning || isStartingServer) && settings.autoStartStreamingOnLaunch
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

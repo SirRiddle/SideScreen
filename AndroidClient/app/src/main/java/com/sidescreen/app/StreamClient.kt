@@ -3,6 +3,7 @@ package com.sidescreen.app
 import android.content.Context
 import android.media.MediaFormat
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Process
 import android.util.Log
@@ -202,29 +203,66 @@ class StreamClient(
     data class PairingSuccess(val token: ByteArray, val macName: String)
 
     /**
-     * Opens a TCP socket to host:port, bound to the active WiFi network. On some
-     * Android setups (especially LG/Android 12), an app's default outbound socket
-     * may take a route that silently drops LAN traffic; binding to the WIFI
-     * Network explicitly avoids that.
+     * Opens a TCP socket to host:port. When the Mac sits on a WiFi network's local
+     * subnet, the socket is bound to that network: on some Android setups
+     * (especially LG/Android 12), an app's default outbound socket may take a
+     * route that silently drops LAN traffic, and binding avoids that. A WiFi
+     * network without internet counts too: with mobile data on, Android makes
+     * cellular the default network and an unbound socket would never reach the LAN.
+     *
+     * Any other destination uses default routing. A bound socket only consults
+     * that network's routing table, so binding unconditionally broke two setups:
+     * - a Mac reached over Tailscale or another VPN (issue #121): the VPN route
+     *   is skipped and traffic leaves on WiFi. A VPN route more specific than the
+     *   WiFi subnet also wins here ([WifiBindPolicy]).
+     * - a Mac joined to the tablet's own hotspot while the tablet is also on an
+     *   upstream WiFi: hotspot routes live in netd's local_network table, which
+     *   only unbound sockets consult, so traffic goes to the upstream router.
      */
     private fun openWirelessSocket(): Socket {
         try {
-            val sock = Socket()
+            var sock = Socket()
             sock.tcpNoDelay = true
+            // Resolved once: the route check and connect() must use the same address.
+            val dest = java.net.InetAddress.getByName(host)
             val cm = context.getSystemService(ConnectivityManager::class.java)
-            val wifiNetwork =
-                cm.allNetworks.firstOrNull { net ->
-                    val caps = cm.getNetworkCapabilities(net)
-                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true &&
-                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            var wifiNetwork: Network? = null
+            var wifiPrefix: Int? = null
+            var vpnPrefix: Int? = null
+            for (net in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(net) ?: continue
+                val prefix =
+                    cm.getLinkProperties(net)?.routes
+                        ?.filter { !it.isDefaultRoute && it.matches(dest) }
+                        ?.maxOfOrNull { it.destination.prefixLength }
+                        ?: continue
+                // VPN first: a VPN's capabilities also list its underlying WiFi transport.
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    vpnPrefix = maxOf(vpnPrefix ?: prefix, prefix)
+                } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && prefix > (wifiPrefix ?: -1)) {
+                    wifiNetwork = net
+                    wifiPrefix = prefix
                 }
-            if (wifiNetwork != null) {
-                Log.i(TAG, "openWirelessSocket: binding socket to WiFi network $wifiNetwork")
-                wifiNetwork.bindSocket(sock)
-            } else {
-                Log.w(TAG, "openWirelessSocket: no WiFi network found, using default routing")
             }
-            sock.connect(java.net.InetSocketAddress(host, port), 5000)
+            val bindTo = wifiNetwork
+            if (bindTo != null && WifiBindPolicy.shouldBind(wifiPrefix, vpnPrefix)) {
+                Log.i(TAG, "openWirelessSocket: $host is on WiFi $bindTo's subnet (/$wifiPrefix), binding socket")
+                try {
+                    bindTo.bindSocket(sock)
+                } catch (e: IOException) {
+                    // An always-on VPN that blocks bypass rejects the bind (EPERM). The old
+                    // code failed the connection here; default routing may still reach the Mac.
+                    Log.w(TAG, "openWirelessSocket: bind rejected (${e.message}), using default routing")
+                    sock.close()
+                    sock = Socket()
+                    sock.tcpNoDelay = true
+                }
+            } else {
+                val why =
+                    if (bindTo == null) "is not on a WiFi subnet" else "has a more specific VPN route (/$vpnPrefix)"
+                Log.i(TAG, "openWirelessSocket: $host $why, using default routing")
+            }
+            sock.connect(java.net.InetSocketAddress(dest, port), 5000)
             return sock
         } catch (e: java.net.SocketTimeoutException) {
             Log.e(TAG, "openWirelessSocket: TCP connect timeout to $host:$port (5s)")

@@ -127,21 +127,37 @@ class VideoEncoder {
         return min(effectiveBitrate * 1_000_000, Int(Int32.max))
     }
 
+    private(set) var lowLatencyActive = false
+    /// The submission came out, was dropped or was refused.
+    var onSubmissionFinished: ((UInt64) -> Void)?
+
     private func setupCompressionSession() {
         var session: VTCompressionSession?
 
-        let status = VTCompressionSessionCreate(
-            allocator: kCFAllocatorDefault,
-            width: Int32(width),
-            height: Int32(height),
-            codecType: codec == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264,
-            encoderSpecification: [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true] as CFDictionary,
-            imageBufferAttributes: nil,
-            compressedDataAllocator: nil,
-            outputCallback: encodingOutputCallback,
-            refcon: Unmanaged.passUnretained(self).toOpaque(),
-            compressionSessionOut: &session
-        )
+        func create(lowLatency: Bool) -> OSStatus {
+            var specification: [CFString: Any] = [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true]
+            if lowLatency {
+                specification[kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = true
+            }
+            return VTCompressionSessionCreate(
+                allocator: kCFAllocatorDefault,
+                width: Int32(width),
+                height: Int32(height),
+                codecType: codec == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264,
+                encoderSpecification: specification as CFDictionary,
+                imageBufferAttributes: nil,
+                compressedDataAllocator: nil,
+                outputCallback: encodingOutputCallback,
+                refcon: Unmanaged.passUnretained(self).toOpaque(),
+                compressionSessionOut: &session
+            )
+        }
+        lowLatencyActive = TestArm.current.lowLatency
+        var status = create(lowLatency: lowLatencyActive)
+        if status != noErr, lowLatencyActive {
+            lowLatencyActive = false
+            status = create(lowLatency: false)
+        }
 
         guard status == noErr, let session = session else {
             debugLog("Failed to create compression session: \(status)")
@@ -256,14 +272,17 @@ class VideoEncoder {
     /// Callable from any capture queue: the frame is submitted on
     /// `sessionQueue`, so it never meets a session that a settings change is
     /// tearing down.
-    func encode(pixelBuffer: CVPixelBuffer, presentationTimeStamp: CMTime, captureNanos: UInt64? = nil) {
+    func encode(pixelBuffer: CVPixelBuffer, presentationTimeStamp: CMTime, captureNanos: UInt64? = nil, submissionID: UInt64 = 0) {
         sessionQueue.sync {
-            encodeOnSessionQueue(pixelBuffer: pixelBuffer, presentationTimeStamp: presentationTimeStamp, captureNanos: captureNanos)
+            encodeOnSessionQueue(pixelBuffer: pixelBuffer, presentationTimeStamp: presentationTimeStamp, captureNanos: captureNanos, submissionID: submissionID)
         }
     }
 
-    private func encodeOnSessionQueue(pixelBuffer: CVPixelBuffer, presentationTimeStamp: CMTime, captureNanos: UInt64?) {
-        guard let session = compressionSession else { return }
+    private func encodeOnSessionQueue(pixelBuffer: CVPixelBuffer, presentationTimeStamp: CMTime, captureNanos: UInt64?, submissionID: UInt64) {
+        guard let session = compressionSession else {
+            onSubmissionFinished?(submissionID)
+            return
+        }
 
         let duration = CMTime(value: 1, timescale: CMTimeScale(frameRate))
 
@@ -272,8 +291,9 @@ class VideoEncoder {
         // frame-age stats include capture-queue residence, not just encode→send;
         // keepalive/fallback callers omit it and are stamped at encode entry.
         let frameAgeOrigin = captureNanos ?? DispatchTime.now().uptimeNanoseconds
-        let refconValue = UnsafeMutableRawPointer.allocate(byteCount: 8, alignment: 8)
+        let refconValue = UnsafeMutableRawPointer.allocate(byteCount: 16, alignment: 8)
         refconValue.storeBytes(of: frameAgeOrigin, as: UInt64.self)
+        refconValue.storeBytes(of: submissionID, toByteOffset: 8, as: UInt64.self)
 
         let shouldForceKeyframe = stateLock.withLock { state -> Bool in
             guard state.pendingForceKeyframe else { return false }
@@ -298,6 +318,7 @@ class VideoEncoder {
             // callback for a rejected submission, which frees it (Chromium and
             // FFmpeg both hit that double free). If no callback comes, 8 bytes leak.
             logEncoderIssue("VTCompressionSessionEncodeFrame failed: \(status)", isDrop: false)
+            onSubmissionFinished?(submissionID)
         }
     }
 
@@ -338,7 +359,9 @@ private let encodingOutputCallback: VTCompressionOutputCallback = { (outputCallb
     // dropped frame still holds the capture-side encode gate until its 250 ms
     // timeout, as before: releasing it early needs per-submission IDs.
     let timestamp: UInt64
+    var submissionID: UInt64 = 0
     if let frameRefcon = sourceFrameRefCon {
+        submissionID = frameRefcon.load(fromByteOffset: 8, as: UInt64.self)
         timestamp = frameRefcon.load(as: UInt64.self)
         frameRefcon.deallocate()
     } else {
@@ -347,6 +370,8 @@ private let encodingOutputCallback: VTCompressionOutputCallback = { (outputCallb
 
     guard let refcon = outputCallbackRefCon else { return }
     let encoder = Unmanaged<VideoEncoder>.fromOpaque(refcon).takeUnretainedValue()
+    // Every way out frees the slot, after the frame (if any) reached the sender.
+    defer { encoder.onSubmissionFinished?(submissionID) }
 
     guard status == noErr, let sampleBuffer = sampleBuffer else {
         if status != noErr {

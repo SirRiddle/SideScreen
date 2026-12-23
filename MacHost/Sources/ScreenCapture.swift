@@ -55,6 +55,69 @@ class ScreenCapture {
     /// Set once in setupForVirtualDisplay, before any frame arrives; nil when
     /// this stream doesn't use it.
     private var keepWarm: EncoderKeepWarm?
+    private let captureLag = CaptureLagStats()
+    private var armTimer: DispatchSourceTimer?
+    private var armSwitching = false
+    private let rebuildLock = NSLock()
+
+    private func startArmPolling() {
+        armTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "TestArm", qos: .utility))
+        timer.schedule(deadline: .now() + 2, repeating: 0.5)
+        timer.setEventHandler { [weak self] in
+            guard let arm = TestArm.readFile(), arm != TestArm.current else { return }
+            DispatchQueue.main.async { self?.switchArm(to: arm) }
+        }
+        timer.resume()
+        armTimer = timer
+    }
+
+    /// Main queue. Every change drains the encoder, then rebuilds encoder and
+    /// capture, also when only the keep-warm differs: same disturbance for all.
+    private func switchArm(to arm: TestArm) {
+        guard isStreaming, encoder != nil, !armSwitching, arm != TestArm.current else { return }
+        if arm.warm, keepWarm == nil {
+            debugLog("TEST ARM REFUSED \(arm.name): no keep-warm, 'Low latency at 120 Hz' is off")
+            return
+        }
+        armSwitching = true
+        gateLock.withLock { state in
+            state.switching = true
+            state.pending = nil
+        }
+        finishSwitch(to: arm, attemptsLeft: 40)
+    }
+
+    /// Waits until the old encoder has given back every frame.
+    private func finishSwitch(to arm: TestArm, attemptsLeft: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            guard let self else { return }
+            let drained = self.gateLock.withLock { $0.slots.isEmpty }
+            if !drained, attemptsLeft > 0 {
+                self.finishSwitch(to: arm, attemptsLeft: attemptsLeft - 1)
+                return
+            }
+            defer {
+                self.gateLock.withLock { $0.switching = false }
+                self.armSwitching = false
+            }
+            guard self.isStreaming else { return }
+            guard drained, !self.stateLock.withLock({ $0.fallbackActive }) else {
+                debugLog("TEST ARM REFUSED \(arm.name): encoder not drained or capture is on CGDisplayStream")
+                return
+            }
+            TestArm.set(arm)
+            self.gateLock.withLock { $0.slots.limit = arm.maxInFlight }
+            self.keepWarm?.reset()
+            self.rebuildEncoder()
+            self.restartAttempted = false
+            if arm.lowLatency, self.encoder?.lowLatencyActive != true {
+                debugLog("TEST ARM REFUSED \(arm.name): low-latency encoder unavailable")
+            } else {
+                debugLog("TEST ARM \(arm.name)")
+            }
+        }
+    }
     /// True between startStreaming and stopStreaming. Guards wake-triggered
     /// restarts from re-enabling capture after a stop.
     private var isStreaming = false
@@ -90,11 +153,13 @@ class ScreenCapture {
         let buffer: CVPixelBuffer
         let pts: CMTime
         let arrivalNanos: UInt64
+        var submissionID: UInt64 = 0
     }
     private struct GateState {
         var pending: PendingRaw?
-        var encoderBusy = false
-        var busySinceNs: UInt64 = 0
+        var slots = EncoderSlots()
+        /// Draining the encoder before a test arm change.
+        var switching = false
         var sendIdle = true
         var gateTimeouts = 0
         var replacements = 0
@@ -107,46 +172,41 @@ class ScreenCapture {
 
     /// Server pacing feedback (wired from StreamingServer.onSendIdleChanged).
     func setSendIdle(_ idle: Bool) {
-        let toEncode: PendingRaw? = gateLock.withLock { state in
+        gateLock.withLock { state in
             state.sendIdle = idle
-            if idle, !state.encoderBusy, let p = state.pending {
-                state.pending = nil
-                state.encoderBusy = true
-                state.busySinceNs = DispatchTime.now().uptimeNanoseconds
-                return p
-            }
-            return nil
+            submitPending(&state)
         }
-        if let f = toEncode { encodeNow(f) }
+    }
+
+    /// Under gateLock, including the hand-off to encodeQueue: with two frames in
+    /// flight, two threads could otherwise enqueue them in the wrong order.
+    private func submitPending(_ state: inout GateState) {
+        guard state.sendIdle, !state.slots.isFull, !state.switching, let waiting = state.pending else { return }
+        state.pending = nil
+        let (id, pts) = state.slots.submit(pts: waiting.pts, at: DispatchTime.now().uptimeNanoseconds)
+        encodeNow(PendingRaw(buffer: waiting.buffer, pts: pts, arrivalNanos: waiting.arrivalNanos, submissionID: id))
     }
 
     private func submitLatestFrame(buffer: CVPixelBuffer, pts: CMTime, arrivalNanos: UInt64) {
-        let toEncode: PendingRaw? = gateLock.withLock { state in
+        gateLock.withLock { state in
             // No client → drop immediately; don't encode, don't queue, don't
             // hold the encoder busy. The gate stays idle until a client
             // reconnects and resumeCapture() clears the flag.
-            if state.clientPaused { return nil }
+            if state.clientPaused || state.switching { return }
             let now = DispatchTime.now().uptimeNanoseconds
-            if state.encoderBusy && now &- state.busySinceNs > 250_000_000 {
+            if state.slots.expireOldest(at: now) {
                 // VT accepted a frame but never produced output (rare). The
                 // encoded stream is still consistent — nothing was dropped
                 // post-encode — so releasing the gate is safe. Counted.
-                state.encoderBusy = false
                 state.gateTimeouts += 1
                 if state.gateTimeouts <= 3 || state.gateTimeouts % 60 == 0 {
                     debugLog("Encode gate timeout #\(state.gateTimeouts) — releasing")
                 }
             }
-            if !state.encoderBusy && state.sendIdle {
-                state.encoderBusy = true
-                state.busySinceNs = now
-                return PendingRaw(buffer: buffer, pts: pts, arrivalNanos: arrivalNanos)
-            }
             state.pending = PendingRaw(buffer: buffer, pts: pts, arrivalNanos: arrivalNanos)
-            state.replacements += 1
-            return nil
+            submitPending(&state)
+            if state.pending != nil { state.replacements += 1 }
         }
-        if let f = toEncode { encodeNow(f) }
     }
 
     private func encodeNow(_ frame: PendingRaw) {
@@ -155,39 +215,27 @@ class ScreenCapture {
             // If the session's encoder vanished mid-flight (restart), release
             // the gate instead of leaving it permanently busy.
             guard let encoder = self.encoder else {
-                self.encoderFailedToAccept()
+                self.submissionFinished(frame.submissionID)
                 return
             }
-            encoder.encode(pixelBuffer: frame.buffer, presentationTimeStamp: frame.pts, captureNanos: frame.arrivalNanos)
+            encoder.encode(pixelBuffer: frame.buffer, presentationTimeStamp: frame.pts, captureNanos: frame.arrivalNanos, submissionID: frame.submissionID)
         }
     }
 
-    /// Gate release when the submitted frame could not be handed to an encoder.
-    private func encoderFailedToAccept() {
-        gateLock.withLock { $0.encoderBusy = false }
-    }
-
-    /// Called from the encoder output-callback wiring: the submitted frame's
-    /// encode completed (server-side accept is a separate concern).
-    private func encoderDidFinishFrame() {
-        let toEncode: PendingRaw? = gateLock.withLock { state in
-            state.encoderBusy = false
+    /// The frame came out, was dropped, or was never accepted: its slot is free
+    /// (server-side accept is a separate concern). Repeats are harmless.
+    private func submissionFinished(_ id: UInt64) {
+        gateLock.withLock { state in
+            state.slots.finish(id)
             if state.clientPaused {
                 // A frame that was in-flight when pauseCapture() landed has
                 // finished; don't chain the next one. Clear any stale
                 // pending slot so resume starts clean.
                 state.pending = nil
-                return nil
+                return
             }
-            if state.sendIdle, let p = state.pending {
-                state.pending = nil
-                state.encoderBusy = true
-                state.busySinceNs = DispatchTime.now().uptimeNanoseconds
-                return p
-            }
-            return nil
+            submitPending(&state)
         }
-        if let f = toEncode { encodeNow(f) }
     }
 
     /// Pause encoding and drop queued frames when no client is connected.
@@ -210,7 +258,7 @@ class ScreenCapture {
     func resumeCapture() {
         gateLock.withLock { state in
             state.clientPaused = false
-            state.encoderBusy = false
+            state.slots.reset()
             state.pending = nil
             keepWarm?.setBlocked(false, by: .noClient)
         }
@@ -334,6 +382,7 @@ class ScreenCapture {
         // on Apple Silicon, so Intel Macs don't spend the power.
         if preferLowLatencySize, refreshRate > CodecLimits.clientLimitReferenceFps {
             keepWarm = EncoderKeepWarm()
+            keepWarm?.realFrameActive = { [weak self] in self?.gateLock.withLock { !$0.slots.isEmpty } ?? false }
         }
         #endif
         try await setupDisplay()
@@ -509,7 +558,7 @@ class ScreenCapture {
         let config = SCStreamConfiguration()
         config.width = width
         config.height = height
-        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps * TestArm.current.intervalDivisor))
         // Video-range (16-235) rather than full-range (0-255). VideoToolbox
         // derives the bitstream's VUI full_range_flag from the pixel format,
         // and several Android vendor display paths (Xiaomi/HyperOS among
@@ -519,7 +568,7 @@ class ScreenCapture {
         // default, so it renders identically everywhere.
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         config.showsCursor = true
-        config.queueDepth = 4
+        config.queueDepth = TestArm.current.queueDepth
         config.backgroundColor = .clear
         config.scalesToFit = false
 
@@ -533,8 +582,11 @@ class ScreenCapture {
     // MARK: - Shared frame handler (used by both startStreaming and restartStream)
 
     private func configureFrameHandler(label: String) {
-        let queue = DispatchQueue(label: "encodeQueue.\(label)", qos: .userInteractive)
-        encodeQueue = queue
+        // One queue across capture restarts, so two frames in flight can't be
+        // handed over by two queues in the wrong order.
+        if encodeQueue == nil {
+            encodeQueue = DispatchQueue(label: "encodeQueue", qos: .userInteractive)
+        }
         lastPixelBuffer = nil
 
         streamOutput?.onFrameReceived = { [weak self] sampleBuffer in
@@ -564,8 +616,13 @@ class ScreenCapture {
             if let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
                 // Only new pictures count as activity, not keepalives or replays.
                 self.keepWarm?.noteFrame(at: frameArrivalNanos, shown: pts)
+                if isFirst { debugLog("TEST frame timestamp is \((Double(frameArrivalNanos) / 1_000_000_000 - pts.seconds) * 1000) ms before arrival") }
                 self.lastPixelBuffer = imageBuffer
                 self.submitLatestFrame(buffer: imageBuffer, pts: pts, arrivalNanos: frameArrivalNanos)
+                if let info = (CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first,
+                   let shown = info[.displayTime] as? UInt64 {
+                    self.captureLag.note(displayTime: shown, arrival: frameArrivalNanos)
+                }
             } else if let cached = self.lastPixelBuffer {
                 // Frameless sample (rare): re-submit the cached one, freshly
                 // stamped — it passes through the same replaceable slot.
@@ -586,6 +643,9 @@ class ScreenCapture {
         currentBitrateFloorMbps = bitrateFloorMbps
 
         isStreaming = true
+        _ = FrameTrace.shared // opens the trace once per launch, before the first frame
+        gateLock.withLock { $0.slots.limit = TestArm.current.maxInFlight }
+        DispatchQueue.main.async { [weak self] in self?.startArmPolling() }
         keepWarm?.setBlocked(false, by: .stopped)
 
         // Keep the display awake for the whole streaming session so the virtual
@@ -596,9 +656,9 @@ class ScreenCapture {
         let (width, height) = encodeSize(for: codec)
 
         encoder = VideoEncoder(width: width, height: height, codec: codec, bitrateMbps: bitrateMbps, quality: quality, gamingBoost: gamingBoost, frameRate: frameRate, bitrateFloorMbps: bitrateFloorMbps)
-        encoder?.onEncodedFrame = { [weak server, weak self] data, timestamp, isKeyframe in
+        encoder?.onSubmissionFinished = { [weak self] id in self?.submissionFinished(id) }
+        encoder?.onEncodedFrame = { [weak server] data, timestamp, isKeyframe in
             server?.sendFrame(data, timestamp: timestamp, isKeyframe: isKeyframe)
-            self?.encoderDidFinishFrame()
         }
         // Apply any keyframe request that arrived before the encoder existed
         let shouldForceInitialKeyframe = keyframeRequestLock.withLock { state -> Bool in
@@ -715,6 +775,12 @@ class ScreenCapture {
 
         Task {
             do {
+                // A newer restart may already have its own stream running:
+                // stopping it here would freeze the picture.
+                guard isStreaming, gen == streamGeneration else {
+                    debugLog("restartStream(gen \(gen)) superseded before it began — aborting")
+                    return
+                }
                 // Stop existing stream
                 try? await stream?.stopCapture()
                 // A stopStreaming() or a newer restart superseded this one — do
@@ -938,6 +1004,10 @@ class ScreenCapture {
     }
 
     private func rebuildEncoder() {
+        // A test arm switch (main queue) and a client renegotiation (network
+        // queue) take turns.
+        rebuildLock.lock()
+        defer { rebuildLock.unlock() }
         if let keepWarm {
             keepWarm.releasingEncoder { replaceEncoder() }
         } else {
@@ -950,9 +1020,9 @@ class ScreenCapture {
         let (width, height) = encodeSize(for: codec)
         let server = currentServer
         let newEncoder = VideoEncoder(width: width, height: height, codec: codec, bitrateMbps: currentBitrateMbps, quality: currentQuality, gamingBoost: currentGamingBoost, frameRate: currentFrameRate, bitrateFloorMbps: currentBitrateFloorMbps)
-        newEncoder.onEncodedFrame = { [weak server, weak self] data, timestamp, isKeyframe in
+        newEncoder.onSubmissionFinished = { [weak self] id in self?.submissionFinished(id) }
+        newEncoder.onEncodedFrame = { [weak server] data, timestamp, isKeyframe in
             server?.sendFrame(data, timestamp: timestamp, isKeyframe: isKeyframe)
-            self?.encoderDidFinishFrame()
         }
         newEncoder.requestKeyframe()
         encoder = newEncoder
@@ -965,6 +1035,7 @@ class ScreenCapture {
         // it cannot resurrect capture after this stop.
         isStreaming = false
         streamGeneration &+= 1
+        DispatchQueue.main.async { [armTimer] in armTimer?.cancel() }
         keepWarm?.setBlocked(true, by: .stopped)
 
         // Cancel frame flow monitor

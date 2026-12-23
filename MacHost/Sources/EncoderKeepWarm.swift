@@ -16,19 +16,13 @@ import os
 /// lock held on the capture path for longer than a few comparisons.
 /// KeepWarmPolicy decides when it runs.
 final class EncoderKeepWarm {
-    /// Measured on an M4 Pro with a 2384x1536 HEVC stream at 120 Hz.
-    /// Typing: 29 ms per frame without this, 13.5 ms with it, the same at any
-    /// rate from 8 to 20 fps. At 6 fps, or at 1280x720 below 30 fps, it works
-    /// only some of the time, and at 640x360 not at all. Smaller frames that do
-    /// work save no power (about 0.3 W either way). It takes effect within
-    /// 250 ms and is gone 250 ms after it stops.
-    static let frameWidth = 2384
-    static let frameHeight = 1536
-    static let framesPerSecond = 12.0
+    static var frameWidth: Int { TestArm.current.warmWidth }
+    static var frameHeight: Int { TestArm.current.warmHeight }
+    /// 0 fps keeps the session open without frames; 4 is then only the check rate.
+    static var framesPerSecond: Double { TestArm.current.warmFps > 0 ? TestArm.current.warmFps : 4 }
 
-    /// `defaults write com.sidescreen.app SideScreen_encoderKeepWarm -bool NO`
-    /// turns it off without a restart, to compare frame age with and without.
-    private static let overrideKey = "SideScreen_encoderKeepWarm"
+    /// True while a real frame is in the encoder (test arm "gap").
+    var realFrameActive: (() -> Bool)?
     /// While frames arrive but it isn't running (caret blinking, nobody
     /// typing), look at the input state at most this often.
     private static let recheckIntervalNs: UInt64 = 50_000_000
@@ -87,6 +81,15 @@ final class EncoderKeepWarm {
         setBlocked(false, by: .encoderRebuild)
     }
 
+    /// The arm changed: the next frame starts it again with the new size.
+    func reset() {
+        queue.async {
+            self.stop()
+            self.retryAfterNs = 0
+            self.loggedStart = false
+        }
+    }
+
     deinit {
         timer?.cancel()
     }
@@ -121,13 +124,22 @@ final class EncoderKeepWarm {
         timer.setEventHandler { [weak self] in self?.tick() }
         self.timer = timer
         timer.resume()
+        debugLog("TEST keep-warm on")
     }
 
-    private func tick() {
+    private func tick(attempt: Int = 0) {
         let inputAge = Self.inputAgeNs()
         let keepRunning = stateLock.withLock { $0.policy.shouldRun(at: DispatchTime.now().uptimeNanoseconds, inputAgeNs: inputAge) }
         guard keepRunning, Self.isEnabled, let helper else {
+            guard attempt == 0 else { return }
             stop()
+            return
+        }
+        guard TestArm.current.warmFps > 0 else { return }
+        if TestArm.current.gap, realFrameActive?() == true {
+            // Look again every millisecond until just before the next tick.
+            guard attempt < Int(1000 / Self.framesPerSecond) - 5 else { return }
+            queue.asyncAfter(deadline: .now() + .milliseconds(1)) { [weak self] in self?.tick(attempt: attempt + 1) }
             return
         }
         do {
@@ -138,6 +150,7 @@ final class EncoderKeepWarm {
     }
 
     private func stop() {
+        if timer != nil { debugLog("TEST keep-warm off") }
         timer?.cancel()
         timer = nil
         helper = nil
@@ -151,12 +164,13 @@ final class EncoderKeepWarm {
     }
 
     private static var isEnabled: Bool {
-        UserDefaults.standard.object(forKey: overrideKey) as? Bool ?? true
+        TestArm.current.warm
     }
 
     /// Time since the last key press, pointer move or tablet touch (those
     /// arrive as posted events) in this login session.
     private static func inputAgeNs() -> UInt64 {
+        if TestArm.current.force { return 0 }
         guard let anyInput = CGEventType(rawValue: ~0) else { return .max }
         let seconds = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInput)
         guard seconds.isFinite, seconds >= 0, seconds < 1_000_000 else { return .max }

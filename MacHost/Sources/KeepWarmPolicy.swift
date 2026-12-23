@@ -88,7 +88,7 @@ struct KeepWarmPolicy {
         guard blockers.isEmpty, let last = lastFrameNs else { return false }
         // A frame stamped just after `now` was read counts as current.
         guard now <= last || now - last < Self.frameLingerNs else { return false }
-        return isDense(at: now) || (inputAgeNs < Self.inputLingerNs && !isVideo(at: now))
+        return isDense(at: now) || (inputAgeNs < Self.inputLingerNs && !(TestArm.current.sparesVideo && isVideo(at: now)))
     }
 
     private func isDense(at now: UInt64) -> Bool {

@@ -25,7 +25,7 @@ fork rules, e.g. the wire invariants in `CLAUDE.md`).
 | 0446f6d | 2026-11-23 | web: warmer thanks to earlier donors | skipped | — | Website. |
 | f0d9f4a | 2026-11-24 | release: 1.2.1 — new Settings window on the Mac | deferred | — | Rewrites `SettingsWindow.swift` (sidebar panes) and adds Pro upsell: a FREE badge, multi-tablet / tablet audio / per-tablet display greyed out as "Pro", and an About link to the Pro page. It has no behaviour fixes: outside the views, only the window became resizable with a remembered frame. The fork has changed that file a lot since `73b8067` (per-tablet profiles, Low latency at 120 Hz, ADB path, bitrate Max). Porting the layout without the Pro UI needs the owner's go-ahead. |
 | 6ec6e31 | 2026-11-24 | docs: changelog — SideScreen Pro is 1.2.1 too | skipped | — | Upstream changelog. |
-| 1b956ec | 2026-12-11 | release: 1.3.0 — Wi-Fi through a VPN | partial | ad40eab | Took the icon with transparent corners and the port without a thousands separator (also applied to the Server Port field). The Android Wi-Fi fix for a VPN or ad blocker is covered (`WifiBindPolicy`, 34e0302). The Mac's VPN addresses in the pairing QR are a feature: B10. MIT, like every upstream version up to 1.3.0. |
+| 1b956ec | 2026-12-11 | release: 1.3.0 — Wi-Fi through a VPN | adapted | fea1864, af75833 | Took the icon with transparent corners and the port without a thousands separator (also applied to the Server Port field). The Android Wi-Fi fix for a VPN or ad blocker was mostly covered (`WifiBindPolicy`, 34e0302); the retry after a refused connect() was added. The Mac's VPN addresses in the pairing QR were added on top of the fork's own Wi-Fi binding rules. MIT, like every upstream version up to 1.3.0. |
 | 102d5fa | 2026-12-11 | license: GPL-3.0 from here on | deferred | — | Upstream is GPL-3.0 after 1.3.0. The fork is MIT. See B11 before taking a later upstream commit. |
 
 ## Open upstream PRs
@@ -34,6 +34,7 @@ fork rules, e.g. the wire invariants in `CLAUDE.md`).
 
 | PR | Head | Triaged | Title | Verdict | Fork commit(s) | Notes |
 |---|---|---|---|---|---|---|
+| #143 | 8dcde3a | 2026-12-23 | fix(android): ask for the panel's fastest refresh rate while streaming | covered | 267022b | The fork's own fix, offered upstream. |
 | #142 | 767774d | 2026-12-23 | fix(mac): remap touch coordinates for letterboxed/pillarboxed frames | deferred | — | A real bug here too: `handleTouch` maps the full frame onto the display bounds, so touches land off when the picture has black bars. To port once `ScreenCapture.swift` is free: B12. |
 | #141 | 8622b62 | 2026-12-23 | fix(mac): capture every frame of a 120 Hz display | deferred | — | The fork has the same capture values (`minimumFrameInterval` 1/fps, `queueDepth` 4). Being tried in the encoder-delay work: B13. |
 | #138 | e94e162 | 2026-12-23 | feat: accept paired tablets over Wi-Fi with no monitor | deferred | — | The setting is a feature. Its host-side fix is covered: the fork already admits a newcomer on the side while a client streams (`stagePendingConnection`). One gap remains in the fork's own probe: B15. |
@@ -72,7 +73,7 @@ its status to `done <fork commit>` or `dropped <reason>`. Keep `|` out of the ce
 | B7 | #43 d585b60 | check, then port | Background server teardown. First measure whether the fork's sender pacing already keeps `stop()`'s main-thread drain short. | open |
 | B8 | fork (from #126) | fix | Release the encode gate on VideoToolbox drops or errors without waiting 250 ms. Needs per-submission IDs, and an unreadable encoded frame needs a keyframe. | open |
 | B9 | fork (found in CI) | check, then fix | On `macos-15-intel`, `testSliderDragWhileStreamingKeepsEncoding` produced no encoded output after the drag on the sync branch (46852014953) and on a `main` baseline with only the runner-selection change (46855212137). The sync run logged repeated `-12902` callbacks after rebuilding at a requested bitrate capped to `Int32.max` bps. Software fallback is a hypothesis. The test is now split: the moderate-bitrate drag (60–99 Mbps) runs whenever VideoToolbox creates a HEVC session, and the extreme-bitrate drag skips when the session does not report hardware acceleration (`VideoEncoder.usesHardwareEncoder`). Still open: on a physical Intel Mac, check whether HEVC keeps producing frames when Settings "Max" (2147 Mbps) is selected during streaming. If it reproduces, isolate the trigger before choosing a bitrate cap or fallback. | open |
-| B10 | 1b956ec | owner decision | VPN addresses in the pairing QR, so a tablet on another network connects through Tailscale without typing an address. | open |
+| B10 | 1b956ec | owner decision | VPN addresses in the pairing QR, so a tablet on another network connects through Tailscale without typing an address. | done af75833 |
 | B11 | 102d5fa | owner decision | Upstream is GPL-3.0 after 1.3.0. Taking the maintainer's later commits would mean releasing the fork under GPL-3.0. Contributor changes are offered under MIT (upstream `CONTRIBUTING.md`), but PR branches cut after 102d5fa (#135, #138, #141, #142) carry the GPL-3.0 tree: port only the contributor's own diff. #132 to #134 are on the MIT tree. | open |
 | B12 | #142 767774d | port | Touch mapping for pictures with black bars. Touches `ScreenCapture.swift` and `AppDelegate.swift`. | open |
 | B13 | #141 8622b62, #134 62c6564 | measure, then port | Capture every 120 Hz frame (interval 1/(2 x fps), queue depth 6) and low-latency rate control. Measure each on its own; the fork keeps one frame in flight. | open |
@@ -170,10 +171,10 @@ carry `-x`, so `git log --grep 'cherry picked from'` lists them. Deliberately no
    - Push the branch by name (`git push origin sync/…`). Never use `--tags` or `--follow-tags`.
    - Don't open a PR on the fork (owner's rule). Run CI on the branch with `gh workflow run <workflow> -R SirRiddle/SideScreen
      --ref <branch>`, then merge it into `main` with a merge commit once it is green.
-   - The macOS jobs (`build-mac.yml`, `release.yml`) run on GitHub's Intel runner `macos-15-intel` by default,
-     because recent arm64 jobs failed to acquire a runner ("not acquired by Runner of type hosted") and GitHub
-     reported arm64 capacity constraints.
-     For an Apple Silicon run, dispatch `gh workflow run build-mac.yml -R SirRiddle/SideScreen --ref <branch>
-     -f mac_runner=macos-15`. The extreme-bitrate slider-drag test skips when the session does not report
-     hardware acceleration; the moderate-bitrate drag runs whenever VideoToolbox creates a HEVC session (B9).
+   - GitHub drops a macOS job that gets no runner within 15 minutes. `release.yml` therefore builds on Intel and
+     arm64 at once and publishes one of the two. `build-mac.yml` starts on Intel. `retry-mac-runner.yml` starts a
+     dropped run again, up to 8 attempts, and `build-mac.yml` switches between Intel and arm64 on each one. For a
+     fixed runner, pass `-f mac_runner=macos-15` (or `macos-15-intel`). The extreme-bitrate slider-drag test skips
+     when the session does not report hardware acceleration; the moderate-bitrate drag runs whenever VideoToolbox
+     creates a HEVC session (B9).
    - Releasing (`scripts/bump-version.sh`, `scripts/release.sh`) is a separate step for the owner to decide.

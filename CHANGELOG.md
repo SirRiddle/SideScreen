@@ -9,24 +9,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+---
+
+<a id="1.3.0"></a>
+## [1.3.0] - 2026-12-23
+
+Brings in upstream 1.3.0's Wi-Fi through a VPN. It also contains the Android refresh-rate fix from 1.2.2, which was tagged but not published.
+
+### Added
+- **Wi-Fi works through a VPN** (upstream 1.3.0). With Tailscale or a similar VPN on both the Mac and the tablet, the tablet can connect from another network, or on a Wi-Fi that keeps devices apart. The pairing QR now carries the Mac's VPN address next to its Wi-Fi address. The tablet tries the Wi-Fi address first, then the VPN one. How fast it is depends on the VPN.
+- **Mac: the VPN address is shown under the pairing QR** (upstream 1.3.0).
+
 ### Fixed
+- **Android: USB streams ask for the tablet's fastest refresh rate.** Only WiFi streams did, and only if the panel was running slower when they connected. Both now ask for the fastest rate at the current resolution, even when it is already active. The system can still overrule that: a OnePlus Pad 3 on OxygenOS was seen dropping to 50 Hz about 3 seconds after the last touch.
+- **Android: Wi-Fi with a VPN or ad blocker that refuses direct connections.** If Android refuses the direct Wi-Fi connection while connecting, the app now tries the normal route too (upstream 1.3.0).
+- **Android: reconnecting waits for the current attempt** (up to 35 seconds) before it starts another one, and gives up on a device that accepts the connection but never answers.
 - **Mac: the app icon no longer shows as a white square on macOS 15 and earlier** (upstream 1.3.0).
 - **Mac: the port reads 54321 instead of 54,321** in Settings (upstream 1.3.0).
+
+### Upgrading
+- **Android:** updates 1.2.0 or later in place.
+- **Mac:** Side Screen's updater offers this version, or download it below.
+- **To use a VPN,** update both apps, then scan the pairing QR again while the Mac's VPN is connected. If you pair by code, enter the Mac's VPN address there. Existing pairings keep working on the same Wi-Fi.
+- **Both apps** work with older versions of the other: the streaming protocol does not change.
 
 ---
 
 <a id="1.2.2"></a>
 ## [1.2.2] - 2026-12-23
 
+Tagged but not published: GitHub had no Mac free to build it. Its fix is in 1.3.0.
+
 A small Android fix for jittery USB streams. The Mac app is the same as 1.2.1 apart from its version number.
 
 ### Fixed
 - **Android: USB streams ask for the tablet's fastest refresh rate.** Only WiFi streams did, and only if the panel was running slower when they connected. Both now ask for the fastest rate at the current resolution, even when it is already active. The system can still overrule that: a OnePlus Pad 3 on OxygenOS was seen dropping to 50 Hz about 3 seconds after the last touch.
-
-### Upgrading
-- **Android:** updates 1.2.0 or 1.2.1 in place.
-- **Mac:** Side Screen's updater offers this version, but it brings no Mac changes.
-- **Both apps** work with older versions of the other: this release does not change the wire protocol.
 
 ---
 

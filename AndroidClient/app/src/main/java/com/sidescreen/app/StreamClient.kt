@@ -10,12 +10,17 @@ import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
+import java.io.Closeable
 import java.io.DataInputStream
 import java.io.IOException
+import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 
 class StreamClient(
@@ -24,16 +29,20 @@ class StreamClient(
     private val context: Context,
     /** Other addresses of the same Mac (wireless only): tried after [host], see [HostFallback]. */
     private val altHosts: List<String> = emptyList(),
-) {
+) : Closeable {
     /** The address the wireless connection actually went to: [host] or one of [altHosts]. */
     @Volatile
     var connectedHost: String = host
         private set
 
-    private var socket: Socket? = null
+    private val socketSlot = SocketSlot()
     private var inputStream: DataInputStream? = null
     private var outputStream: java.io.DataOutputStream? = null
-    private var isConnected = false
+
+    @Volatile private var streaming = false
+
+    /** Never true again once closed, even if a connect was still finishing on another thread. */
+    private val isConnected get() = streaming && !socketSlot.isClosed
 
     /** Dead-link watchdog state (LinkLiveness, issue #72). nanoTime; 0 = not armed. */
     @Volatile private var lastPongNs = 0L
@@ -152,12 +161,9 @@ class StreamClient(
     suspend fun connect() =
         withContext(Dispatchers.IO) {
             try {
-                socket =
-                    Socket(host, port).apply {
-                        tcpNoDelay = true
-                    }
-                inputStream = DataInputStream(java.io.BufferedInputStream(socket?.getInputStream(), 65536))
-                outputStream = java.io.DataOutputStream(socket?.getOutputStream())
+                val s = openUsbSocket()
+                inputStream = DataInputStream(java.io.BufferedInputStream(s.getInputStream(), 65536))
+                outputStream = java.io.DataOutputStream(s.getOutputStream())
                 streamCodecIsHevc = true
                 codecNegotiated = false
                 prepareAdvertisements()
@@ -168,7 +174,7 @@ class StreamClient(
                 advertiseFrameMetadataSupport()
                 lastPongNs = System.nanoTime() // arm the dead-link watchdog from connect time
                 lastPingCallNs = 0L
-                isConnected = true
+                markStreaming()
                 lastKeyframeReceivedNs = 0L
                 synchronized(keyframeRequestLock) {
                     lastKeyframeRequestNs = 0L
@@ -180,10 +186,31 @@ class StreamClient(
                 receiveData()
             } catch (e: Exception) {
                 Log.e(TAG, "❌ Connection error", e)
-                onConnectionStatus?.invoke(false)
-                cleanup()
+                disconnect()
             }
         }
+
+    /** Tries every address of [host] in turn, as Socket(host, port) does. */
+    private fun openUsbSocket(): Socket {
+        var failure = IOException("No address for $host")
+        for (address in InetAddress.getAllByName(host)) {
+            val s = socketSlot.open()
+            try {
+                s.connect(InetSocketAddress(address, port), CONNECT_TIMEOUT_MS)
+                return s
+            } catch (e: IOException) {
+                s.close()
+                failure = e
+            }
+        }
+        throw failure
+    }
+
+    /** Throws if this client was closed while it was still connecting. */
+    private fun markStreaming() {
+        streaming = true
+        if (socketSlot.isClosed) throw SocketException("Closed while connecting")
+    }
 
     sealed class WirelessConnectError(msg: String) : Exception(msg) {
         object NetworkUnreachable : WirelessConnectError("Mac unreachable — check both on same WiFi")
@@ -247,6 +274,7 @@ class StreamClient(
         host: String,
         timeoutMs: Int,
     ): Socket {
+        if (socketSlot.isClosed) throw SocketException("Closed while connecting") // before any name lookup
         // Resolved once: the route check and connect() must use the same address.
         val dest = java.net.InetAddress.getByName(host)
         val wifi = wifiNetworkToBind(dest)
@@ -261,6 +289,7 @@ class StreamClient(
         } catch (e: java.net.SocketTimeoutException) {
             throw e
         } catch (e: IOException) {
+            if (socketSlot.isClosed) throw e
             Log.w(
                 TAG,
                 "openSocket: bound socket refused (${e.javaClass.simpleName}: ${e.message}), using default routing",
@@ -301,16 +330,18 @@ class StreamClient(
         }
     }
 
-    /** Connects to [dest]:port, bound to [network] when one is given. Closes the socket on failure. */
+    /**
+     * Connects to [dest]:port, bound to [network] when one is given. Closes the socket on failure.
+     * Once this client is closed every call fails at once, which also ends a [HostFallback] run.
+     */
     private fun connectSocket(
         dest: java.net.InetAddress,
         network: Network?,
         timeoutMs: Int,
     ): Socket {
-        val sock = Socket()
+        val sock = socketSlot.open()
         try {
-            sock.tcpNoDelay = true
-            network?.bindSocket(sock)
+            if (network != null) socketSlot.whileOpen { network.bindSocket(sock) }
             sock.connect(java.net.InetSocketAddress(dest, port), timeoutMs)
             return sock
         } catch (e: IOException) {
@@ -353,7 +384,7 @@ class StreamClient(
             openWirelessSocket().use { s ->
                 // A silent listener (user typed the wrong port) must not hang
                 // the dialog forever: bound every blocking read.
-                s.soTimeout = PAIRING_READ_TIMEOUT_MS
+                s.soTimeout = HANDSHAKE_READ_TIMEOUT_MS
 
                 try {
                     s.getOutputStream().write(AuthHandshake.encodePairingRequest(code, deviceName))
@@ -399,12 +430,25 @@ class StreamClient(
 
     /**
      * Wireless connect: opens TCP, performs auth handshake, then resumes the existing receive loop on success.
-     * Throws WirelessConnectError on any failure.
+     * Throws WirelessConnectError on any failure, with the socket closed.
      */
     suspend fun connectWireless(
         token: ByteArray,
         deviceName: String,
     ) = withContext(Dispatchers.IO) {
+        try {
+            openWirelessStream(token, deviceName)
+        } catch (e: Exception) {
+            close()
+            throw e
+        }
+        receiveData()
+    }
+
+    private fun openWirelessStream(
+        token: ByteArray,
+        deviceName: String,
+    ) {
         val plan =
             HostFallback.plan(
                 host,
@@ -440,10 +484,6 @@ class StreamClient(
             s.getOutputStream().write(request)
             s.getOutputStream().flush()
         } catch (e: IOException) {
-            try {
-                s.close()
-            } catch (_: IOException) {
-            }
             throw WirelessConnectError.NetworkUnreachable
         }
 
@@ -458,64 +498,33 @@ class StreamClient(
             }
             s.soTimeout = 0 // the stream itself is watched by LinkLiveness
         } catch (e: IOException) {
-            try {
-                s.close()
-            } catch (_: IOException) {
-            }
             throw WirelessConnectError.NetworkUnreachable
         }
-        if (read != 5) {
-            try {
-                s.close()
-            } catch (_: IOException) {
-            }
-            throw WirelessConnectError.ProtocolError
-        }
+        if (read != 5) throw WirelessConnectError.ProtocolError
 
-        val status =
-            AuthHandshake.parseResponse(responseBuf) ?: run {
-                try {
-                    s.close()
-                } catch (_: IOException) {
-                }
-                throw WirelessConnectError.ProtocolError
-            }
+        val status = AuthHandshake.parseResponse(responseBuf) ?: throw WirelessConnectError.ProtocolError
         Log.i(TAG, "connectWireless: handshake response status=$status")
         when (status) {
-            AuthHandshake.ResponseStatus.OK -> {
-                socket = s
-                inputStream = DataInputStream(java.io.BufferedInputStream(s.getInputStream(), 65536))
-                outputStream = java.io.DataOutputStream(s.getOutputStream())
-                streamCodecIsHevc = true
-                codecNegotiated = false
-                prepareAdvertisements()
-                advertiseAvcOnlyIfNeeded() // MUST precede type 8: type 8 can trigger the server's early protocol finish
-                advertiseDecoderLimits() // Also before type 8, for the same reason
-                advertiseDesktopGeometrySupport() // Likewise
-                advertiseIdentity() // Likewise: the Mac picks this tablet's profile when type 8 lands
-                advertiseFrameMetadataSupport()
-                lastPongNs = System.nanoTime() // arm the dead-link watchdog from connect time
-                lastPingCallNs = 0L
-                isConnected = true
-                diagLog("Wireless connected to $connectedHost:$port")
-                onConnectionStatus?.invoke(true)
-                receiveData()
-            }
-            AuthHandshake.ResponseStatus.INVALID_TOKEN -> {
-                try {
-                    s.close()
-                } catch (_: IOException) {
-                }
-                throw WirelessConnectError.TokenRejected
-            }
-            else -> {
-                try {
-                    s.close()
-                } catch (_: IOException) {
-                }
-                throw WirelessConnectError.ProtocolError
-            }
+            AuthHandshake.ResponseStatus.OK -> Unit
+            AuthHandshake.ResponseStatus.INVALID_TOKEN -> throw WirelessConnectError.TokenRejected
+            else -> throw WirelessConnectError.ProtocolError
         }
+
+        inputStream = DataInputStream(java.io.BufferedInputStream(s.getInputStream(), 65536))
+        outputStream = java.io.DataOutputStream(s.getOutputStream())
+        streamCodecIsHevc = true
+        codecNegotiated = false
+        prepareAdvertisements()
+        advertiseAvcOnlyIfNeeded() // MUST precede type 8: type 8 can trigger the server's early protocol finish
+        advertiseDecoderLimits() // Also before type 8, for the same reason
+        advertiseDesktopGeometrySupport() // Likewise
+        advertiseIdentity() // Likewise: the Mac picks this tablet's profile when type 8 lands
+        advertiseFrameMetadataSupport()
+        lastPongNs = System.nanoTime() // arm the dead-link watchdog from connect time
+        lastPingCallNs = 0L
+        markStreaming()
+        diagLog("Wireless connected to $connectedHost:$port")
+        onConnectionStatus?.invoke(true)
     }
 
     private fun advertiseDesktopGeometrySupport() {
@@ -699,11 +708,19 @@ class StreamClient(
 
     private fun writeRaw(bytes: ByteArray) {
         try {
-            socket?.getOutputStream()?.let { out ->
+            socketSlot.socket?.getOutputStream()?.let { out ->
                 out.write(bytes)
                 out.flush()
             }
         } catch (_: Exception) {
+        }
+    }
+
+    /** The decoder, the ping timer and touch input can still call in while this client is being closed. */
+    private fun enqueueWrite(task: () -> Unit) {
+        try {
+            touchExecutor.execute(task)
+        } catch (_: RejectedExecutionException) {
         }
     }
 
@@ -733,11 +750,11 @@ class StreamClient(
         if (action == 1 && count == 1) {
             // Coalesceable: replace any unsent move; the task drains the slot.
             pendingMove.set(bytes)
-            touchExecutor.execute {
+            enqueueWrite {
                 pendingMove.getAndSet(null)?.let { writeRaw(it) }
             }
         } else {
-            touchExecutor.execute { writeRaw(bytes) }
+            enqueueWrite { writeRaw(bytes) }
         }
     }
 
@@ -774,7 +791,7 @@ class StreamClient(
 
         val flags = if (force) KEYFRAME_REQUEST_FLAG_FORCE else 0
         diagLog("Requesting keyframe: reason=$reason, force=$force")
-        touchExecutor.execute { writeRaw(byteArrayOf(MESSAGE_KEYFRAME_REQUEST.toByte(), flags.toByte())) }
+        enqueueWrite { writeRaw(byteArrayOf(MESSAGE_KEYFRAME_REQUEST.toByte(), flags.toByte())) }
     }
 
     /**
@@ -795,16 +812,13 @@ class StreamClient(
             lastPongNs = 0L
             // Unblocks readByte() in the receive loop, whose finally{} runs the normal
             // disconnect path, so the app's involuntary-drop reconnect takes over.
-            try {
-                socket?.close()
-            } catch (_: IOException) {
-            }
+            socketSlot.close()
             return
         }
         val buffer = ByteBuffer.allocate(9).order(ByteOrder.LITTLE_ENDIAN)
         buffer.put(4.toByte()) // Type 4: ping
         buffer.putLong(System.nanoTime())
-        touchExecutor.execute { writeRaw(buffer.array()) }
+        enqueueWrite { writeRaw(buffer.array()) }
     }
 
     private fun updateStats(bytes: Int) {
@@ -892,9 +906,8 @@ class StreamClient(
         }
     }
 
-    fun disconnect() {
-        isConnected = false
-        cleanup()
+    private fun disconnect() {
+        close()
         onConnectionStatus?.invoke(false)
         Log.d(TAG, "Disconnected")
     }
@@ -902,37 +915,23 @@ class StreamClient(
     private val cleanedUp = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /**
-     * Idempotent teardown of socket + both worker executors. The receive loop
-     * calls this from its own thread after an EOF/error — awaiting an executor's
-     * termination from its own thread would deadlock, so that executor is shut
-     * down but never awaited when running on itself.
+     * Idempotent teardown of socket + both worker executors, at any stage of connecting; the
+     * socket is closed by the time any caller returns. The receive loop
+     * calls this from its own thread after an EOF/error — awaiting its executor's
+     * termination there would deadlock, so it is shut down but not awaited.
      */
-    private fun cleanup() {
+    override fun close() {
+        streaming = false
+        socketSlot.close()
         if (!cleanedUp.compareAndSet(false, true)) return
         try {
-            outputStream?.close()
-            inputStream?.close()
-            socket?.close()
-
-            val onTouchWorker = Thread.currentThread().name == "TouchThread"
             val onReceiveWorker = Thread.currentThread().name == "ReceiveThread"
 
-            touchExecutor.shutdown()
-            if (!onTouchWorker) {
-                try {
-                    if (!touchExecutor.awaitTermination(500, TimeUnit.MILLISECONDS)) {
-                        touchExecutor.shutdownNow()
-                        touchExecutor.awaitTermination(200, TimeUnit.MILLISECONDS)
-                    }
-                } catch (e: InterruptedException) {
-                    touchExecutor.shutdownNow()
-                    Thread.currentThread().interrupt()
-                }
-            } else {
-                touchExecutor.shutdownNow()
-            }
+            // Nothing queued can be written any more, so don't wait for it.
+            touchExecutor.shutdownNow()
 
-            // Receive executor: same rule, never self-await (liveness beats tidiness).
+            // Usually instant with the socket closed. The caller releases the decoder next, which
+            // this thread may still be feeding. Never self-await (liveness beats tidiness).
             receiveExecutor.shutdown()
             if (!onReceiveWorker) {
                 try {
@@ -946,7 +945,6 @@ class StreamClient(
         }
         outputStream = null
         inputStream = null
-        socket = null
     }
 
     private fun diagLog(msg: String) = DiagLog.log("SC", msg)
@@ -957,7 +955,7 @@ class StreamClient(
         // Only a desync guard — acquireBuffer allocates the real frame size, so a generous bound
         // costs nothing. Must clear a keyframe at panel resolution and the highest offered bitrate.
         private const val MAX_FRAME_SIZE = 32 * 1024 * 1024 // 32MB
-        private const val PAIRING_READ_TIMEOUT_MS = 10_000
+        private const val CONNECT_TIMEOUT_MS = 5_000
         private const val HANDSHAKE_READ_TIMEOUT_MS = 10_000
         private const val KEYFRAME_REQUEST_INTERVAL_NS = 500_000_000L
         private const val KEYFRAME_STALE_INTERVAL_NS = 1_500_000_000L

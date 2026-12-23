@@ -51,6 +51,20 @@ private extension String {
     var nilIfEmpty: String? { isEmpty ? nil : self }
 }
 
+private extension NWEndpoint.Host {
+    /// "192.168.0.95", without the "%en0" scope Network.framework may append.
+    var addressString: String {
+        let text: String
+        switch self {
+        case .ipv4(let v4): text = "\(v4)"
+        case .ipv6(let v6): text = "\(v6)"
+        case .name(let name, _): text = name
+        @unknown default: text = "\(self)"
+        }
+        return text.split(separator: "%").first.map(String.init) ?? text
+    }
+}
+
 private extension NWEndpoint {
     var isLoopback: Bool {
         switch self {
@@ -506,7 +520,7 @@ class StreamingServer {
             conn.cancel()
             return
         }
-        debugLog("Newcomer via LAN — running auth handshake on the side")
+        debugLog("Newcomer via \(Self.isOverVPN(conn) ? "VPN" : "LAN") — running auth handshake on the side")
         runAuthHandshake(connection: conn, expectedToken: expected) { [weak self] deviceName in
             guard let self = self, self.pendingConnection === conn else {
                 conn.cancel()
@@ -564,6 +578,13 @@ class StreamingServer {
         adoptConnection(conn)
     }
 
+    /// True when the client came in on one of the Mac's VPN tunnel addresses.
+    private static func isOverVPN(_ conn: NWConnection) -> Bool {
+        guard case .hostPort(let host, _)? = conn.currentPath?.localEndpoint else { return false }
+        let address = host.addressString
+        return LANAddressResolver.ipv4Interfaces().contains { LANAddressResolver.isTunnel($0.name) && $0.ip == address }
+    }
+
     private func onConnectionReady(_ conn: NWConnection) {
         if conn.endpoint.isLoopback {
             debugLog("Client connected via loopback (USB) — skipping auth")
@@ -575,7 +596,7 @@ class StreamingServer {
             conn.cancel()
             return
         }
-        debugLog("Client connected via LAN — running auth handshake")
+        debugLog("Client connected via \(Self.isOverVPN(conn) ? "VPN" : "LAN") — running auth handshake")
         runAuthHandshake(connection: conn, expectedToken: expected) { [weak self] deviceName in
             self?.completeWirelessAdmission(on: conn, deviceName: deviceName)
         }

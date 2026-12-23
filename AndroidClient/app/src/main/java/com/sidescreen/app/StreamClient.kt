@@ -22,7 +22,14 @@ class StreamClient(
     private val host: String,
     private val port: Int,
     private val context: Context,
+    /** Other addresses of the same Mac (wireless only): tried after [host], see [HostFallback]. */
+    private val altHosts: List<String> = emptyList(),
 ) {
+    /** The address the wireless connection actually went to: [host] or one of [altHosts]. */
+    @Volatile
+    var connectedHost: String = host
+        private set
+
     private var socket: Socket? = null
     private var inputStream: DataInputStream? = null
     private var outputStream: java.io.DataOutputStream? = null
@@ -218,58 +225,97 @@ class StreamClient(
      * - a Mac joined to the tablet's own hotspot while the tablet is also on an
      *   upstream WiFi: hotspot routes live in netd's local_network table, which
      *   only unbound sockets consult, so traffic goes to the upstream router.
+     *
+     * An always-on VPN that blocks bypass refuses the bound socket (EPERM), in
+     * bind or in connect. That attempt is repeated on the default route, which may
+     * still reach the Mac.
      */
     private fun openWirelessSocket(): Socket {
         try {
-            var sock = Socket()
-            sock.tcpNoDelay = true
-            // Resolved once: the route check and connect() must use the same address.
-            val dest = java.net.InetAddress.getByName(host)
-            val cm = context.getSystemService(ConnectivityManager::class.java)
-            var wifiNetwork: Network? = null
-            var wifiPrefix: Int? = null
-            var vpnPrefix: Int? = null
-            for (net in cm.allNetworks) {
-                val caps = cm.getNetworkCapabilities(net) ?: continue
-                val prefix =
-                    cm.getLinkProperties(net)?.routes
-                        ?.filter { !it.isDefaultRoute && it.matches(dest) }
-                        ?.maxOfOrNull { it.destination.prefixLength }
-                        ?: continue
-                // VPN first: a VPN's capabilities also list its underlying WiFi transport.
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                    vpnPrefix = maxOf(vpnPrefix ?: prefix, prefix)
-                } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && prefix > (wifiPrefix ?: -1)) {
-                    wifiNetwork = net
-                    wifiPrefix = prefix
-                }
-            }
-            val bindTo = wifiNetwork
-            if (bindTo != null && WifiBindPolicy.shouldBind(wifiPrefix, vpnPrefix)) {
-                Log.i(TAG, "openWirelessSocket: $host is on WiFi $bindTo's subnet (/$wifiPrefix), binding socket")
-                try {
-                    bindTo.bindSocket(sock)
-                } catch (e: IOException) {
-                    // An always-on VPN that blocks bypass rejects the bind (EPERM). The old
-                    // code failed the connection here; default routing may still reach the Mac.
-                    Log.w(TAG, "openWirelessSocket: bind rejected (${e.message}), using default routing")
-                    sock.close()
-                    sock = Socket()
-                    sock.tcpNoDelay = true
-                }
-            } else {
-                val why =
-                    if (bindTo == null) "is not on a WiFi subnet" else "has a more specific VPN route (/$vpnPrefix)"
-                Log.i(TAG, "openWirelessSocket: $host $why, using default routing")
-            }
-            sock.connect(java.net.InetSocketAddress(dest, port), 5000)
-            return sock
+            return openSocket(host, HostFallback.FULL_TIMEOUT_MS)
         } catch (e: java.net.SocketTimeoutException) {
             Log.e(TAG, "openWirelessSocket: TCP connect timeout to $host:$port (5s)")
             throw WirelessConnectError.NetworkUnreachable
         } catch (e: IOException) {
             Log.e(TAG, "openWirelessSocket: TCP connect failed to $host:$port: ${e.javaClass.simpleName}: ${e.message}")
             throw WirelessConnectError.NetworkUnreachable
+        }
+    }
+
+    /** [openWirelessSocket] for any of the Mac's addresses; failures come out as they are. */
+    private fun openSocket(
+        host: String,
+        timeoutMs: Int,
+    ): Socket {
+        // Resolved once: the route check and connect() must use the same address.
+        val dest = java.net.InetAddress.getByName(host)
+        val wifi = wifiNetworkToBind(dest)
+        if (wifi == null) {
+            Log.i(TAG, "openSocket: $host is not on a WiFi subnet or has a closer VPN route, using default routing")
+            return connectSocket(dest, null, timeoutMs)
+        }
+        try {
+            val sock = connectSocket(dest, wifi, timeoutMs)
+            Log.i(TAG, "openSocket: $host is on WiFi $wifi's subnet, socket bound")
+            return sock
+        } catch (e: java.net.SocketTimeoutException) {
+            throw e
+        } catch (e: IOException) {
+            Log.w(
+                TAG,
+                "openSocket: bound socket refused (${e.javaClass.simpleName}: ${e.message}), using default routing",
+            )
+            return connectSocket(dest, null, timeoutMs)
+        }
+    }
+
+    /** The WiFi network to bind to for [dest], or null for default routing ([WifiBindPolicy]). */
+    private fun wifiNetworkToBind(dest: java.net.InetAddress): Network? {
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        var wifiNetwork: Network? = null
+        var wifiPrefix: Int? = null
+        var vpnPrefix: Int? = null
+        for (net in cm.allNetworks) {
+            val caps = cm.getNetworkCapabilities(net) ?: continue
+            val prefix =
+                cm.getLinkProperties(net)?.routes
+                    ?.filter { !it.isDefaultRoute && it.matches(dest) }
+                    ?.maxOfOrNull { it.destination.prefixLength }
+                    ?: continue
+            // VPN first: a VPN's capabilities also list its underlying WiFi transport.
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                vpnPrefix = maxOf(vpnPrefix ?: prefix, prefix)
+            } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && prefix > (wifiPrefix ?: -1)) {
+                wifiNetwork = net
+                wifiPrefix = prefix
+            }
+        }
+        return wifiNetwork.takeIf { WifiBindPolicy.shouldBind(wifiPrefix, vpnPrefix) }
+    }
+
+    /** A VPN is up on the tablet, so an address the Mac has on a VPN may answer. */
+    private fun vpnActive(): Boolean {
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        return cm.allNetworks.any {
+            cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+        }
+    }
+
+    /** Connects to [dest]:port, bound to [network] when one is given. Closes the socket on failure. */
+    private fun connectSocket(
+        dest: java.net.InetAddress,
+        network: Network?,
+        timeoutMs: Int,
+    ): Socket {
+        val sock = Socket()
+        try {
+            sock.tcpNoDelay = true
+            network?.bindSocket(sock)
+            sock.connect(java.net.InetSocketAddress(dest, port), timeoutMs)
+            return sock
+        } catch (e: IOException) {
+            runCatching { sock.close() }
+            throw e
         }
     }
 
@@ -359,12 +405,34 @@ class StreamClient(
         token: ByteArray,
         deviceName: String,
     ) = withContext(Dispatchers.IO) {
-        Log.i(TAG, "connectWireless: trying $host:$port (device=$deviceName, token bytes=${token.size})")
-
-        val s = openWirelessSocket()
+        val plan =
+            HostFallback.plan(
+                host,
+                altHosts,
+                vpnActive = vpnActive(),
+                hostOnOwnSubnet =
+                    runCatching { wifiNetworkToBind(java.net.InetAddress.getByName(host)) != null }
+                        .getOrDefault(false),
+            )
         Log.i(
             TAG,
-            "connectWireless: TCP connected, sending handshake (${37 + deviceName.toByteArray().size} bytes)",
+            "connectWireless: trying ${plan.joinToString { "${it.host} (${it.timeoutMs} ms)" }} port $port " +
+                "(device=$deviceName, token bytes=${token.size})",
+        )
+
+        val won =
+            try {
+                HostFallback.connect(plan) { openSocket(it.host, it.timeoutMs) }
+            } catch (e: IOException) {
+                Log.e(TAG, "connectWireless: no address answered: ${e.javaClass.simpleName}: ${e.message}")
+                throw WirelessConnectError.NetworkUnreachable
+            }
+        val s = won.connection
+        connectedHost = won.host
+        Log.i(
+            TAG,
+            "connectWireless: TCP connected to ${won.host}, " +
+                "sending handshake (${37 + deviceName.toByteArray().size} bytes)",
         )
 
         val request = AuthHandshake.encodeRequest(token, deviceName)
@@ -382,11 +450,13 @@ class StreamClient(
         val responseBuf = ByteArray(5)
         var read = 0
         try {
+            s.soTimeout = HANDSHAKE_READ_TIMEOUT_MS // something that accepts but never answers is not the Mac
             while (read < 5) {
                 val r = s.getInputStream().read(responseBuf, read, 5 - read)
                 if (r <= 0) break
                 read += r
             }
+            s.soTimeout = 0 // the stream itself is watched by LinkLiveness
         } catch (e: IOException) {
             try {
                 s.close()
@@ -427,7 +497,7 @@ class StreamClient(
                 lastPongNs = System.nanoTime() // arm the dead-link watchdog from connect time
                 lastPingCallNs = 0L
                 isConnected = true
-                diagLog("Wireless connected to $host:$port")
+                diagLog("Wireless connected to $connectedHost:$port")
                 onConnectionStatus?.invoke(true)
                 receiveData()
             }
@@ -888,6 +958,7 @@ class StreamClient(
         // costs nothing. Must clear a keyframe at panel resolution and the highest offered bitrate.
         private const val MAX_FRAME_SIZE = 32 * 1024 * 1024 // 32MB
         private const val PAIRING_READ_TIMEOUT_MS = 10_000
+        private const val HANDSHAKE_READ_TIMEOUT_MS = 10_000
         private const val KEYFRAME_REQUEST_INTERVAL_NS = 500_000_000L
         private const val KEYFRAME_STALE_INTERVAL_NS = 1_500_000_000L
         private const val MESSAGE_VIDEO_FRAME = 0

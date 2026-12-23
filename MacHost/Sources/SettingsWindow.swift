@@ -1691,6 +1691,10 @@ struct WirelessSection: View {
     @ObservedObject var settings: DisplaySettings
     let pairedDeviceStore: PairedDeviceStore
     @State private var qrImage: NSImage?
+    /// What the QR on screen encodes, so it is only redrawn when that changes.
+    @State private var qrURL = ""
+    /// The Mac's VPN addresses the QR carries next to the LAN address.
+    @State private var vpnAddresses: [String] = []
     @State private var pairedDevices: [PairedDevice] = []
     @State private var showResetConfirm = false
     /// Used to force the relative-time labels to recompute every tick even when
@@ -1736,6 +1740,12 @@ struct WirelessSection: View {
                     Text(LANAddressResolver.primaryIPv4().map { "Listening: \($0):" + String(settings.port) } ?? "WiFi disconnected — no LAN address")
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundColor(.secondary)
+                    if !vpnAddresses.isEmpty {
+                        Text("VPN: " + vpnAddresses.map { "\($0):\(settings.port)" }.joined(separator: ", "))
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(.secondary)
+                            .help("The QR carries this address too. A tablet that cannot reach the Mac on Wi-Fi (another network, or a Wi-Fi that keeps devices apart) connects through the VPN instead, as long as it runs the same VPN.")
+                    }
                     if let code = settings.pairingCode {
                         HStack(spacing: 10) {
                             VStack { Divider() }
@@ -1830,6 +1840,7 @@ struct WirelessSection: View {
         .onReceive(Timer.publish(every: 5, on: .main, in: .common).autoconnect()) { now in
             nowTick = now
             refreshPaired()
+            refreshQR() // a VPN switched on or off, or a new Wi-Fi: the QR follows
         }
         .alert("Reset Token?", isPresented: $showResetConfirm) {
             Button("Cancel", role: .cancel) { }
@@ -1846,9 +1857,14 @@ struct WirelessSection: View {
 
     private func refreshQR() {
         let token = WirelessAuth.loadOrCreate()
-        let host = LANAddressResolver.primaryIPv4() ?? "0.0.0.0"
+        let interfaces = LANAddressResolver.ipv4Interfaces()
+        let host = LANAddressResolver.primary(in: interfaces) ?? "0.0.0.0"
+        let vpn = LANAddressResolver.vpnAddresses(in: interfaces)
         let name = Host.current().localizedName ?? "Mac"
-        let url = PairingURL.build(host: host, port: settings.port, token: token, name: name)
+        let url = PairingURL.build(host: host, port: settings.port, token: token, name: name, altHosts: vpn)
+        guard url != qrURL || qrImage == nil else { return }
+        qrURL = url
+        vpnAddresses = vpn
         qrImage = QRRenderer.render(url: url, size: 180)
     }
 

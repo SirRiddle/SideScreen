@@ -49,6 +49,9 @@ import java.net.Socket
 
 private fun mainDiag(msg: String) = DiagLog.log("MA", msg)
 
+/** Longest a wireless dial can take: a Wi-Fi address, three VPN ones, a retry and the handshake. */
+private const val MAX_DIAL_WAIT_MS = 35_000
+
 class MainActivity : AppCompatActivity() {
     private lateinit var wirelessController: WirelessTabController
     private val pairedHostStorage by lazy { PairedHostStorage(this) }
@@ -231,8 +234,8 @@ class MainActivity : AppCompatActivity() {
                     ),
                 storage = pairedHostStorage,
                 cameraPerm = cameraPerm,
-                onConnectRequested = { host, port, token, deviceName, macName ->
-                    connectWireless(host, port, token, deviceName, macName)
+                onConnectRequested = { host, port, token, deviceName, macName, altHosts ->
+                    connectWireless(host, port, token, deviceName, macName, altHosts)
                 },
                 onCodePairRequested = { showCodePairingDialog() },
             )
@@ -1259,7 +1262,8 @@ class MainActivity : AppCompatActivity() {
                         val entry = pairedHostStorage.load()
                         wirelessController.onConnectSuccess(
                             entry?.macName ?: "Mac",
-                            entry?.host ?: "—",
+                            // The address that answered, which is the VPN one away from home.
+                            streamClient?.connectedHost ?: entry?.host ?: "—",
                         )
                     }
                 } else {
@@ -1438,11 +1442,12 @@ class MainActivity : AppCompatActivity() {
         token: ByteArray,
         deviceName: String,
         macName: String,
+        altHosts: List<String> = emptyList(),
     ) {
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 log("Connecting wirelessly to $host:$port...")
-                streamClient = StreamClient(host, port, applicationContext)
+                streamClient = StreamClient(host, port, applicationContext, altHosts)
                 setupStreamClientCallbacks()
                 connectInFlight = true
                 try {
@@ -1651,7 +1656,11 @@ class MainActivity : AppCompatActivity() {
                         wirelessController.reconnectNow()
                     }
                     var waited = 0
-                    while (!isConnected && waited < 3000 && !userInitiatedDisconnect) {
+                    // Wait for a dial that is still running: trying several addresses can take
+                    // longer than the usual pause, and a second dial would compete with it.
+                    while (!isConnected && !userInitiatedDisconnect &&
+                        (waited < 3000 || (connectInFlight && waited < MAX_DIAL_WAIT_MS))
+                    ) {
                         kotlinx.coroutines.delay(250)
                         waited += 250
                     }

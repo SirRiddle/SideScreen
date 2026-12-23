@@ -5,8 +5,8 @@ This file records every upstream commit and open PR the fork has triaged: what w
 and where it landed. `scripts/upstream-check.sh` reads it to list what is new or changed since the last triage.
 Humans and agents both work from this file; the runbook is at the end.
 
-<!-- sync-point: 6ec6e317e448b2858340824b286293423a54f202 -->
-**Sync point:** upstream `main` @ `6ec6e31` (upstream 1.2.1, 2026-11-24), triaged 2026-12-02.
+<!-- sync-point: 102d5fafd772d9cfbc966c325a5367328629a0cb -->
+**Sync point:** upstream `main` @ `102d5fa` (just after upstream 1.3.0, 2026-12-11), triaged 2026-12-23.
 Every upstream commit up to and including it has a verdict (rows below, or the history section for older syncs).
 
 Verdicts: **taken** (cherry-picked as is) · **adapted** (ported with fork-specific changes, listed in the
@@ -25,6 +25,8 @@ fork rules, e.g. the wire invariants in `CLAUDE.md`).
 | 0446f6d | 2026-11-23 | web: warmer thanks to earlier donors | skipped | — | Website. |
 | f0d9f4a | 2026-11-24 | release: 1.2.1 — new Settings window on the Mac | deferred | — | Rewrites `SettingsWindow.swift` (sidebar panes) and adds Pro upsell: a FREE badge, multi-tablet / tablet audio / per-tablet display greyed out as "Pro", and an About link to the Pro page. It has no behaviour fixes: outside the views, only the window became resizable with a remembered frame. The fork has changed that file a lot since `73b8067` (per-tablet profiles, Low latency at 120 Hz, ADB path, bitrate Max). Porting the layout without the Pro UI needs the owner's go-ahead. |
 | 6ec6e31 | 2026-11-24 | docs: changelog — SideScreen Pro is 1.2.1 too | skipped | — | Upstream changelog. |
+| 1b956ec | 2026-12-11 | release: 1.3.0 — Wi-Fi through a VPN | adapted | fea1864, af75833 | Took the icon with transparent corners and the port without a thousands separator (also applied to the Server Port field). The Android Wi-Fi fix for a VPN or ad blocker was mostly covered (`WifiBindPolicy`, 34e0302); the retry after a refused connect() was added. The Mac's VPN addresses in the pairing QR were added on top of the fork's own Wi-Fi binding rules. MIT, like every upstream version up to 1.3.0. |
+| 102d5fa | 2026-12-11 | license: GPL-3.0 from here on | deferred | — | Upstream is GPL-3.0 after 1.3.0. The fork is MIT. See B11 before taking a later upstream commit. |
 
 ## Open upstream PRs
 
@@ -32,6 +34,14 @@ fork rules, e.g. the wire invariants in `CLAUDE.md`).
 
 | PR | Head | Triaged | Title | Verdict | Fork commit(s) | Notes |
 |---|---|---|---|---|---|---|
+| #143 | 8dcde3a | 2026-12-23 | fix(android): ask for the panel's fastest refresh rate while streaming | covered | 267022b | The fork's own fix, offered upstream. |
+| #142 | 767774d | 2026-12-23 | fix(mac): remap touch coordinates for letterboxed/pillarboxed frames | deferred | — | A real bug here too: `handleTouch` maps the full frame onto the display bounds, so touches land off when the picture has black bars. To port once `ScreenCapture.swift` is free: B12. |
+| #141 | 8622b62 | 2026-12-23 | fix(mac): capture every frame of a 120 Hz display | deferred | — | The fork has the same capture values (`minimumFrameInterval` 1/fps, `queueDepth` 4). Being tried in the encoder-delay work: B13. |
+| #138 | e94e162 | 2026-12-23 | feat: accept paired tablets over Wi-Fi with no monitor | deferred | — | The setting is a feature. Its host-side fix is covered: the fork already admits a newcomer on the side while a client streams (`stagePendingConnection`). One gap remains in the fork's own probe: B15. |
+| #135 | b7150c4 | 2026-12-23 | feat: Restore Pointer Position | deferred | — | Optional feature, off by default: B16. |
+| #134 | 1e7ce37 | 2026-12-23 | perf tuning for the Tab S10+ | deferred | — | Eight separate changes. Worth porting: `TCP_QUICKACK` (B14), low-latency rate control (B13), the tablet-drawn cursor (B17). Hidden copies of the screen: mostly covered, the fork already stops the checklist in `onStop`; `singleTask` is not set. Not assessed further: newest-frame-only rendering, cursor hiding while typing, blanking while the Mac is locked. |
+| #133 | 1082bcd | 2026-12-23 | fix(android): detect stalled wireless sockets, auto-reconnect | covered | — | The fork has a 10 s dead-link watchdog (`LinkLiveness`) and a reconnect loop. |
+| #132 | 60b6db3 | 2026-12-23 | feat: wireless congestion control, adaptive FPS | deferred | — | Feature. It caps the frame rate at 30 fps when its controller reaches 4 Mbps or less, against the owner's wish to stay at 120 Hz: B18. |
 | #128 | bf630f7 | 2026-12-02 | feat(mac): x264 fallback when there is no hardware H.264 encoder | deferred | — | A feature, not a fix. It loads GPL-2.0 libx264 at runtime, adds a new C target and needs `brew install x264` on the build machine and the user's Mac. It only helps Macs without a hardware H.264 encoder (Hackintosh, some old Intel). Revisit if a user hits it. |
 | #127 | e8f6270 | 2026-12-02 | feat(android): support Android 5.1+ (minSdk 22) | deferred | — | Scope decision (minSdk 26 → 22). Its Mac-side `adb reverse --list` workaround matters only for Android < 6 devices. |
 | #126 | 24d973e | 2026-12-02 | fix(mac): log VideoToolbox encoder failures | adapted | 96a1e05, 40f3161, 8c7b07b | Per-session budgets on the encoder lock (errors and drops separate). The output callback frees the refcon on error and drop paths too. A rejected submission's refcon is not freed at the call site, because VideoToolbox may still call back. An early release of the encode gate on drops was tried and reverted (backlog B8). |
@@ -63,6 +73,15 @@ its status to `done <fork commit>` or `dropped <reason>`. Keep `|` out of the ce
 | B7 | #43 d585b60 | check, then port | Background server teardown. First measure whether the fork's sender pacing already keeps `stop()`'s main-thread drain short. | open |
 | B8 | fork (from #126) | fix | Release the encode gate on VideoToolbox drops or errors without waiting 250 ms. Needs per-submission IDs, and an unreadable encoded frame needs a keyframe. | open |
 | B9 | fork (found in CI) | check, then fix | On `macos-15-intel`, `testSliderDragWhileStreamingKeepsEncoding` produced no encoded output after the drag on the sync branch (46852014953) and on a `main` baseline with only the runner-selection change (46855212137). The sync run logged repeated `-12902` callbacks after rebuilding at a requested bitrate capped to `Int32.max` bps. Software fallback is a hypothesis. The test is now split: the moderate-bitrate drag (60–99 Mbps) runs whenever VideoToolbox creates a HEVC session, and the extreme-bitrate drag skips when the session does not report hardware acceleration (`VideoEncoder.usesHardwareEncoder`). Still open: on a physical Intel Mac, check whether HEVC keeps producing frames when Settings "Max" (2147 Mbps) is selected during streaming. If it reproduces, isolate the trigger before choosing a bitrate cap or fallback. | open |
+| B10 | 1b956ec | owner decision | VPN addresses in the pairing QR, so a tablet on another network connects through Tailscale without typing an address. | done af75833 |
+| B11 | 102d5fa | owner decision | Upstream is GPL-3.0 after 1.3.0. Taking the maintainer's later commits would mean releasing the fork under GPL-3.0. Contributor changes are offered under MIT (upstream `CONTRIBUTING.md`), but PR branches cut after 102d5fa (#135, #138, #141, #142) carry the GPL-3.0 tree: port only the contributor's own diff. #132 to #134 are on the MIT tree. | open |
+| B12 | #142 767774d | port | Touch mapping for pictures with black bars. Touches `ScreenCapture.swift` and `AppDelegate.swift`. | open |
+| B13 | #141 8622b62, #134 62c6564 | measure, then port | Capture every 120 Hz frame (interval 1/(2 x fps), queue depth 6) and low-latency rate control. Measure each on its own; the fork keeps one frame in flight. | open |
+| B14 | #134 1c71512 | port, then measure on a tablet | `TCP_QUICKACK` on the tablet's socket. adbd holds small writes until the previous one is acknowledged, up to about 40 ms. The PR re-arms after every read. A tester's comment on the PR reports that re-arming after every write as well removed the remaining stalls; try both. | open |
+| B15 | #138 e94e162 | check, then fix | The tablet's checklist probe sends type 8, so `admitPendingLoopback` takes it for a client and it can replace a live stream (for example a second tablet on USB). Tell the probe apart from a client, and test with its real bytes. | open |
+| B16 | #135 b7150c4 | owner decision | Option to move the pointer back after a touch. | open |
+| B17 | #134 8446332, ab92518 | owner decision | Draw the Mac cursor on the tablet instead of in the video. The PR text reports a median of 25.9 ms down to 2.6 ms from the Mac reading the position to the tablet showing it, together with `TCP_QUICKACK` (B14). Adds opt-in message types 19 to 21, so check them against the wire rules. | open |
+| B18 | #132 60b6db3 | owner decision | Lower bitrate and frame rate automatically on weak Wi-Fi. | open |
 
 ## Review log
 
@@ -86,6 +105,10 @@ Each sync branch is reviewed before it is pushed (runbook step 6).
   - Blocker fixed: freeing the refcon when `VTCompressionSessionEncodeFrame` returns an error could double-free,
     since VideoToolbox may still call back (Chromium and FFmpeg handle this). Only the callback frees it now.
   - The script exits 2 when `upstream/main` is missing after the fetch.
+- **2026-12-23, `sync/upstream-1.3.0`** (codex `gpt-6.2-sol`, high), 7 findings, all fixed.
+  - The Server Port field still showed a thousands separator.
+  - #138's admission fix was wrongly listed as missing from the fork; B15 now covers only the fork's own probe.
+  - Licence of PR branches spelled out per PR; claims for #132 and #134 tied to their source.
 
 ## Earlier syncs (before `73b8067`)
 
@@ -146,11 +169,12 @@ carry `-x`, so `git log --grep 'cherry picked from'` lists them. Deliberately no
    - Update the sync line in `CLAUDE.md` and add user-facing entries under `[Unreleased]` in `CHANGELOG.md`.
 8. **Push:**
    - Push the branch by name (`git push origin sync/…`). Never use `--tags` or `--follow-tags`.
-   - Open a PR on the fork (CI runs on PRs to `main`) and merge it with a merge commit once CI is green.
-   - The macOS jobs (`build-mac.yml`, `release.yml`) run on GitHub's Intel runner `macos-15-intel` by default,
-     because recent arm64 jobs failed to acquire a runner ("not acquired by Runner of type hosted") and GitHub
-     reported arm64 capacity constraints.
-     For an Apple Silicon run, dispatch `gh workflow run build-mac.yml -R SirRiddle/SideScreen --ref <branch>
-     -f mac_runner=macos-15`. The extreme-bitrate slider-drag test skips when the session does not report
-     hardware acceleration; the moderate-bitrate drag runs whenever VideoToolbox creates a HEVC session (B9).
+   - Don't open a PR on the fork (owner's rule). Run CI on the branch with `gh workflow run <workflow> -R SirRiddle/SideScreen
+     --ref <branch>`, then merge it into `main` with a merge commit once it is green.
+   - GitHub drops a macOS job that gets no runner within 15 minutes. `release.yml` therefore builds on Intel and
+     arm64 at once and publishes one of the two. `build-mac.yml` starts on Intel. `retry-mac-runner.yml` starts a
+     dropped run again, up to 8 attempts, and `build-mac.yml` switches between Intel and arm64 on each one. For a
+     fixed runner, pass `-f mac_runner=macos-15` (or `macos-15-intel`). The extreme-bitrate slider-drag test skips
+     when the session does not report hardware acceleration; the moderate-bitrate drag runs whenever VideoToolbox
+     creates a HEVC session (B9).
    - Releasing (`scripts/bump-version.sh`, `scripts/release.sh`) is a separate step for the owner to decide.

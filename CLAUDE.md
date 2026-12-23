@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Context for agents working in this repo. Version of record: `VERSION` (currently 1.2.2).
+Context for agents working in this repo. Version of record: `VERSION` (currently 1.3.0).
 
 ## What this is
 
@@ -30,7 +30,7 @@ cd AndroidClient && ./gradlew :app:testDebugUnitTest   # JUnit4 unit tests
 ./scripts/bump-version.sh [major|minor|patch]  # edits ONLY VERSION; gradle + scripts read it at build time
 ```
 
-CI: `.github/workflows/build-mac.yml` (universal build + swift test + pinned portable swiftlint 0.65.1 --strict + signed test DMG), `build-android.yml` (JDK 17, assembleDebug + unit tests + ktlint), `release.yml` (on numeric tags). Both macOS workflows run on GitHub's **Intel** runner `macos-15-intel` by default: recent `macos-15` jobs failed to acquire a runner ("not acquired by Runner of type hosted"), and GitHub reported arm64 capacity constraints. A manual run can pick `mac_runner=macos-15` for Apple Silicon. The app is Universal either way, but default CI no longer exercises Apple Silicon VideoToolbox. GitHub originally targeted August 2027 for `macos-15-intel` and also offers `macos-26-intel`. Both Intel runs (before this default) produced no encoded output after the slider-drag test's drag; the sync run logged repeated `-12902` callbacks after rebuilding at a requested bitrate capped to `Int32.max` bps. Software fallback is a hypothesis. The extreme-bitrate test (`testExtremeBitrateSliderDragKeepsEncodingOnHardware`) skips when the session does not report hardware acceleration (`VideoEncoder.usesHardwareEncoder`); the moderate-bitrate drag (`testSliderDragWhileStreamingKeepsEncoding`) runs whenever VideoToolbox creates a HEVC session (backlog B9). Wait for green PR CI before merging.
+CI: `.github/workflows/build-mac.yml` (universal build + swift test + pinned portable swiftlint 0.65.1 --strict + signed test DMG), `build-android.yml` (JDK 17, assembleDebug + unit tests + ktlint), `release.yml` (on numeric tags). GitHub drops a macOS job that gets no runner within 15 minutes ("not acquired by Runner of type hosted"), which says nothing about the code. So `release.yml` builds on Intel (`macos-15-intel`) and arm64 (`macos-15`) at once and publishes one of the two, `build-mac.yml` starts on Intel, and `retry-mac-runner.yml` starts a dropped run again (up to 8 attempts; `build-mac.yml` switches pools on each one). Before releasing a newer version, cancel an older release run that is still waiting. The app is Universal either way; only an arm64 run exercises Apple Silicon VideoToolbox (`mac_runner=macos-15` in a manual run). GitHub originally targeted August 2027 for `macos-15-intel` and also offers `macos-26-intel`. The two Intel runs of 2026-12-02 before the test was split produced no encoded output after the slider-drag test's drag; the sync run logged repeated `-12902` callbacks after rebuilding at a requested bitrate capped to `Int32.max` bps. Software fallback is a hypothesis. The extreme-bitrate test (`testExtremeBitrateSliderDragKeepsEncodingOnHardware`) skips when the session does not report hardware acceleration (`VideoEncoder.usesHardwareEncoder`); the moderate-bitrate drag (`testSliderDragWhileStreamingKeepsEncoding`) runs whenever VideoToolbox creates a HEVC session (backlog B9). Before merging, run both build workflows on the branch (`gh workflow run`) and wait for green.
 
 ## Architecture
 
@@ -45,7 +45,7 @@ Touch: MainActivity → StreamClient.sendTouch (type 2, dedicated thread)
 ```
 
 - **USB mode**: Mac runs `adb reverse tcp:<port> tcp:<port>` (AppDelegate finds adb in preset paths), Android connects to `127.0.0.1:<port>`; loopback endpoints are trusted — **no auth**.
-- **Wireless mode**: Android connects to Mac LAN IP, then completes an `SSWA` token handshake. Pairing via QR (`sidescreen://host:port?t=<base64url>&name=…`) or one-time 8-digit code (`SSPC`).
+- **Wireless mode**: Android connects to Mac LAN IP, then completes an `SSWA` token handshake. Pairing via QR (`sidescreen://host:port?t=<base64url>&name=…[&alt=<VPN address>,…]`) or one-time 8-digit code (`SSPC`).
 - Entry point is plain `NSApplication` in `main.swift` (menu-bar app, not a daemon); Launch-at-Login uses SMAppService via `DaemonManager`. Settings persist to UserDefaults with `SideScreen_` prefix (`SettingsWindow.swift`).
 
 ## Wire protocol — do NOT break
@@ -83,9 +83,9 @@ Hard invariants (golden-byte tests in `HandshakeCodecTests.swift` / `AuthHandsha
 
 ## Upstream sync (tranvuongquocdat/SideScreen, remote `upstream`)
 
-Synced through upstream **`6ec6e31`** (1.2.1, 2026-11-24), triaged 2026-12-02. **`UPSTREAM_SYNC.md` is the ledger**: a verdict for every upstream commit and open PR (taken / adapted / skipped / deferred / rejected, with the fork commit and the reason), plus the sync runbook. Start every sync with `scripts/upstream-check.sh` (lists NEW / CHANGED upstream work; exit 3 = something to triage); the `upstream-sync` project skill walks the whole loop.
+Synced through upstream **`102d5fa`** (just after 1.3.0, 2026-12-11), triaged 2026-12-23. **Upstream is GPL-3.0 after 1.3.0 and the fork is MIT**: don't port the maintainer's later commits before the owner decides (backlog B11). **`UPSTREAM_SYNC.md` is the ledger**: a verdict for every upstream commit and open PR (taken / adapted / skipped / deferred / rejected, with the fork commit and the reason), plus the sync runbook. Start every sync with `scripts/upstream-check.sh` (lists NEW / CHANGED upstream work; exit 3 = something to triage); the `upstream-sync` project skill walks the whole loop.
 
 - **Never fetch upstream tags** (`remote.upstream.tagOpt --no-tags`, set by the script): upstream's `1.2.0`/`1.2.1` are different commits from the fork's, and `release.yml` fires on numeric tags. Push branches by name, never `--tags`.
 - Review every sync branch before pushing: `delegate_task` → provider `codex`, model `gpt-6.2-sol`, `reasoningEffort: high`, role `review`, with a self-contained brief (branch, `main..HEAD`, wire invariants, upstream PR numbers).
 - Policy in one line: take fixes/diagnostics/latency-neutral perf; skip Play Store, SideScreen Pro upsell, website, upstream release chores, notarization, upstream Sparkle feed/key; defer redesigns, licensing and minSdk changes to the owner; reject anything that breaks a wire invariant.
-- Owner decisions and fixes still to port live in the **Backlog** table of `UPSTREAM_SYNC.md`, which `scripts/upstream-check.sh` prints after the new items. As of 2026-12-02: the 1.2.1 Settings redesign, minSdk 22, the x264 fallback, demo mode, a rework of the #63 follow-up, #43's port field and teardown, and the encode-gate release on drops.
+- Owner decisions and fixes still to port live in the **Backlog** table of `UPSTREAM_SYNC.md`, which `scripts/upstream-check.sh` prints after the new items. Read it there; the list changes with every sync.

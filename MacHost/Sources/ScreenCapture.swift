@@ -52,6 +52,9 @@ class ScreenCapture {
     private var frameMonitorTimer: DispatchSourceTimer?
     private var restartAttempted = false
     private var wakeObservers: [NSObjectProtocol] = []
+    /// Set once in setupForVirtualDisplay, before any frame arrives; nil when
+    /// this stream doesn't use it.
+    private var keepWarm: EncoderKeepWarm?
     /// True between startStreaming and stopStreaming. Guards wake-triggered
     /// restarts from re-enabling capture after a stop.
     private var isStreaming = false
@@ -194,6 +197,9 @@ class ScreenCapture {
         gateLock.withLock { state in
             state.clientPaused = true
             state.pending = nil
+            // Under the same lock, so a pause and a resume from two threads
+            // can't leave the keep-warm in the opposite state.
+            keepWarm?.setBlocked(true, by: .noClient)
         }
         debugLog("Capture paused — no client connected, encoder idle")
     }
@@ -206,6 +212,7 @@ class ScreenCapture {
             state.clientPaused = false
             state.encoderBusy = false
             state.pending = nil
+            keepWarm?.setBlocked(false, by: .noClient)
         }
         requestKeyframeOrReplayCachedFrame(force: true)
         debugLog("Capture resumed — client connected, requesting keyframe")
@@ -321,6 +328,14 @@ class ScreenCapture {
     func setupForVirtualDisplay(_ displayID: CGDirectDisplayID, refreshRate: Int = 60) async throws {
         self.virtualDisplayID = displayID
         self.refreshRate = refreshRate
+        #if arch(arm64)
+        // Same setting and range as the smaller stream size: above 60 Hz with
+        // "Low latency at 120 Hz" on. The slow encoder state was only measured
+        // on Apple Silicon, so Intel Macs don't spend the power.
+        if preferLowLatencySize, refreshRate > CodecLimits.clientLimitReferenceFps {
+            keepWarm = EncoderKeepWarm()
+        }
+        #endif
         try await setupDisplay()
         try await setupStream()
         await MainActor.run { registerWakeObservers() }
@@ -338,6 +353,18 @@ class ScreenCapture {
         for name in [NSWorkspace.screensDidWakeNotification, NSWorkspace.didWakeNotification] {
             let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 self?.handleWake()
+            }
+            wakeObservers.append(token)
+        }
+        // The encoder keep-warm must not run while the screens are off.
+        for (name, blocker, asleep) in [
+            (NSWorkspace.screensDidSleepNotification, KeepWarmPolicy.Blockers.displayAsleep, true),
+            (NSWorkspace.screensDidWakeNotification, KeepWarmPolicy.Blockers.displayAsleep, false),
+            (NSWorkspace.willSleepNotification, KeepWarmPolicy.Blockers.systemAsleep, true),
+            (NSWorkspace.didWakeNotification, KeepWarmPolicy.Blockers.systemAsleep, false)
+        ] {
+            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.keepWarm?.setBlocked(asleep, by: blocker)
             }
             wakeObservers.append(token)
         }
@@ -535,6 +562,8 @@ class ScreenCapture {
             let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
 
             if let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
+                // Only new pictures count as activity, not keepalives or replays.
+                self.keepWarm?.noteFrame(at: frameArrivalNanos)
                 self.lastPixelBuffer = imageBuffer
                 self.submitLatestFrame(buffer: imageBuffer, pts: pts, arrivalNanos: frameArrivalNanos)
             } else if let cached = self.lastPixelBuffer {
@@ -557,6 +586,7 @@ class ScreenCapture {
         currentBitrateFloorMbps = bitrateFloorMbps
 
         isStreaming = true
+        keepWarm?.setBlocked(false, by: .stopped)
 
         // Keep the display awake for the whole streaming session so the virtual
         // display never idle-sleeps (the sleep/wake cycle is what strands the
@@ -842,7 +872,9 @@ class ScreenCapture {
 
                 // Use CMClock for accurate timestamps instead of raw Mach time
                 let pts = CMClockGetTime(CMClockGetHostTimeClock())
-                self.submitLatestFrame(buffer: pb, pts: pts, arrivalNanos: DispatchTime.now().uptimeNanoseconds)
+                let arrivalNanos = DispatchTime.now().uptimeNanoseconds
+                self.keepWarm?.noteFrame(at: arrivalNanos)
+                self.submitLatestFrame(buffer: pb, pts: pts, arrivalNanos: arrivalNanos)
             }
         ) else {
             debugLog("Failed to create CGDisplayStream — fallback unavailable")
@@ -906,6 +938,15 @@ class ScreenCapture {
     }
 
     private func rebuildEncoder() {
+        if let keepWarm {
+            keepWarm.releasingEncoder { replaceEncoder() }
+        } else {
+            replaceEncoder()
+        }
+        restartStream()
+    }
+
+    private func replaceEncoder() {
         let (width, height) = encodeSize(for: codec)
         let server = currentServer
         let newEncoder = VideoEncoder(width: width, height: height, codec: codec, bitrateMbps: currentBitrateMbps, quality: currentQuality, gamingBoost: currentGamingBoost, frameRate: currentFrameRate, bitrateFloorMbps: currentBitrateFloorMbps)
@@ -915,8 +956,6 @@ class ScreenCapture {
         }
         newEncoder.requestKeyframe()
         encoder = newEncoder
-
-        restartStream()
     }
 
     // MARK: - Stop streaming
@@ -926,6 +965,7 @@ class ScreenCapture {
         // it cannot resurrect capture after this stop.
         isStreaming = false
         streamGeneration &+= 1
+        keepWarm?.setBlocked(true, by: .stopped)
 
         // Cancel frame flow monitor
         stopFrameMonitor()

@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Android: USB streams ask for the tablet's fastest refresh rate.** Only WiFi streams did, and only if the panel was running slower when they connected. Both now ask for the fastest rate at the current resolution, even when it is already active. The system can still overrule that: a OnePlus Pad 3 on OxygenOS was seen dropping to 50 Hz about 3 seconds after the last touch.
+
 ---
 
 <a id="1.2.1"></a>

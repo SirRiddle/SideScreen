@@ -19,6 +19,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.Display
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
@@ -99,8 +100,8 @@ class MainActivity : AppCompatActivity() {
     /** In-flight involuntary-drop reconnect loop. */
     private var reconnectJob: kotlinx.coroutines.Job? = null
 
-    /** Restored into WindowManager attrs on disconnect (0 = was not overridden). */
-    private var savedDisplayModeId = 0
+    /** Restored into WindowManager attrs on disconnect (null = not overridden). */
+    private var savedDisplayModeId: Int? = null
 
     // Checklist status handler
     private val checklistHandler = Handler(Looper.getMainLooper())
@@ -1054,13 +1055,7 @@ class MainActivity : AppCompatActivity() {
                 "res=${displayWidth}x$displayHeight, texture=$useTextureView",
         )
         try {
-            val displayObj =
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    display
-                } else {
-                    @Suppress("DEPRECATION")
-                    windowManager.defaultDisplay
-                }
+            val displayObj = activityDisplay()
             val mime =
                 if (streamClient?.streamCodecIsHevc == false) {
                     MediaFormat.MIMETYPE_VIDEO_AVC
@@ -1140,35 +1135,39 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Pin the panel to its highest-refresh mode at the current resolution while
-     * streaming, and restore the previous mode on disconnect. Without this a
-     * 90/120Hz tablet presents a 60Hz raster: up to ~16.7ms present latency per
-     * frame and wasted decoder operating rate. (KEY_OPERATING_RATE reads the
-     * panel's live refresh, so it follows the mode switch automatically.)
+     * Request the panel's highest-refresh mode at the current resolution while
+     * streaming, and restore the previous window preference on disconnect. A panel
+     * at 60Hz shows only half the frames of a 120fps stream. The request is made even
+     * when the panel is already at that mode, because without one the system may lower
+     * the rate later. It still can: a OnePlus Pad 3 on OxygenOS was seen dropping to
+     * 50Hz about 3s after the last touch in spite of the request.
      */
-    private fun applyHighRefreshMode(enable: Boolean) {
-        val currentDisplay = display ?: return
+    private fun applyHighRefreshMode(connected: Boolean) {
         val lp = window.attributes
-        if (enable) {
-            val current = currentDisplay.mode
-            val best =
-                currentDisplay.supportedModes
-                    .filter {
-                        it.physicalWidth == current.physicalWidth &&
-                            it.physicalHeight == current.physicalHeight
-                    }.maxByOrNull { it.refreshRate }
-            if (best != null && best.refreshRate > current.refreshRate) {
-                savedDisplayModeId = lp.preferredDisplayModeId
-                lp.preferredDisplayModeId = best.modeId
-                window.attributes = lp
-                log("High-refresh mode: ${current.refreshRate}Hz -> ${best.refreshRate}Hz")
-            }
-        } else if (lp.preferredDisplayModeId != 0) {
-            lp.preferredDisplayModeId = savedDisplayModeId
-            window.attributes = lp
-            savedDisplayModeId = 0
+        if (connected) {
+            val currentDisplay = activityDisplay() ?: return
+            val best = HighRefreshMode.pick(currentDisplay)
+            if (savedDisplayModeId == null) savedDisplayModeId = lp.preferredDisplayModeId
+            mainDiag(
+                "High-refresh mode: ${currentDisplay.refreshRate}Hz, " +
+                    "requesting ${best.refreshRate}Hz (mode ${best.id})",
+            )
+            lp.preferredDisplayModeId = best.id
+        } else {
+            lp.preferredDisplayModeId = savedDisplayModeId ?: return
+            savedDisplayModeId = null
         }
+        window.attributes = lp
     }
+
+    /** Activity.getDisplay() only exists on API 30+. */
+    private fun activityDisplay(): Display? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay
+        }
 
     /**
      * Overlay latency line: round-trip time, plus the decoder's measured
@@ -1192,7 +1191,7 @@ class MainActivity : AppCompatActivity() {
     private fun predictionHorizonMs(): Float {
         val rtt = if (lastRttMs > 0f) lastRttMs else 20f
         val decode = videoDecoder?.averageDecodeLatencyMs() ?: 8f
-        val frame = 1000f / (display?.refreshRate ?: 60f)
+        val frame = 1000f / (activityDisplay()?.refreshRate ?: 60f)
         return (rtt / 2f + decode + frame).coerceIn(8f, 35f)
     }
 
@@ -1507,6 +1506,7 @@ class MainActivity : AppCompatActivity() {
                     runOnUiThread {
                         // Update connection state flag
                         isConnected = connected
+                        applyHighRefreshMode(connected)
 
                         if (connected) {
                             updateStatus("Connected - Streaming active")

@@ -29,7 +29,7 @@ the full runbook at its end. Read it first; this skill is the short version.
    are substantial.
 6. Record: rows + `sync-point` marker in `UPSTREAM_SYNC.md`, the sync line in `CLAUDE.md`, `[Unreleased]` in
    `CHANGELOG.md`.
-7. Push the branch by name (never `--tags`), open a PR on `SirRiddle/SideScreen`, merge with a merge commit once
-   CI is green. Do not bump `VERSION` or tag a release unless the owner asks.
+7. Push the branch by name (never `--tags`). Don't open a PR on the fork (owner's rule): run both build workflows on
+   the branch with `gh workflow run`, then merge into `main` with a merge commit once they are green. Do not bump `VERSION` or tag a release unless the owner asks.
 8. Report to the owner: what was taken, adapted, skipped, deferred (with the decision they need to make), and
    what was not verified on a device.

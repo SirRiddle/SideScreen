@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Mac: the app icon no longer shows as a white square on macOS 15 and earlier** (upstream 1.3.0).
+- **Mac: the port reads 54321 instead of 54,321** in Settings (upstream 1.3.0).
+
 ---
 
 <a id="1.2.2"></a>

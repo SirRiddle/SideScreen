@@ -1019,7 +1019,7 @@ struct SettingsView: View {
                                             .stroke(Color.green.opacity(0.3), lineWidth: 2)
                                             .scaleEffect(1.5)
                                     }
-                                Text("Running on port \(settings.port)")
+                                Text("Running on port " + String(settings.port))
                                     .font(.system(size: 12))
                             }
                             .padding(.horizontal, 12)
@@ -1731,7 +1731,9 @@ struct WirelessSection: View {
                         .font(.system(size: 11))
                         .foregroundColor(.secondary)
                         .multilineTextAlignment(.center)
-                    Text(LANAddressResolver.primaryIPv4().map { "Listening: \($0):\(settings.port)" } ?? "WiFi disconnected — no LAN address")
+                    // String(port): interpolated straight into a Text, the number
+                    // is formatted for the locale and reads "54,321".
+                    Text(LANAddressResolver.primaryIPv4().map { "Listening: \($0):" + String(settings.port) } ?? "WiFi disconnected — no LAN address")
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundColor(.secondary)
                     if let code = settings.pairingCode {

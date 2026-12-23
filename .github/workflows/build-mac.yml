@@ -3,27 +3,29 @@ name: Build macOS
 on:
   push:
     branches: [main]
-  # Runs on GitHub's Intel macOS 15 runner by default. Recent macos-15 (arm64)
-  # jobs failed to acquire a runner ("not acquired by Runner of type hosted"), and
-  # GitHub reported arm64 capacity constraints. The app is Universal either way,
-  # but CI then doesn't exercise Apple Silicon VideoToolbox: pick macos-15 in a
-  # manual run for that. GitHub originally targeted August 2027 for macos-15-intel
-  # and also offers macos-26-intel.
+  # GitHub drops a job that gets no runner within 15 minutes ("not acquired by
+  # Runner of type hosted"), and either macOS 15 pool can be out of machines.
+  # The first attempt runs on Intel; retry-mac-runner.yml starts a dropped run
+  # again, and every second attempt uses arm64. The app is Universal either way,
+  # but only an arm64 run exercises Apple Silicon VideoToolbox: pick macos-15 in
+  # a manual run for that. GitHub originally targeted August 2027 for
+  # macos-15-intel and also offers macos-26-intel.
   workflow_dispatch:
     inputs:
       mac_runner:
-        description: 'Runner for the macOS build: Intel (default; arm64 runners are often unavailable) or arm64. Both are macOS 15 images, not identical ones; the app is Universal either way.'
+        description: 'Runner for the macOS build. "auto" starts on Intel and switches between Intel and arm64 on each retry; the app is Universal either way.'
         type: choice
         options:
+          - auto
           - macos-15-intel
           - macos-15
-        default: macos-15-intel
+        default: auto
   pull_request:
     branches: [main]
 
 jobs:
   build:
-    runs-on: ${{ inputs.mac_runner || 'macos-15-intel' }}
+    runs-on: ${{ startsWith(inputs.mac_runner, 'macos-') && inputs.mac_runner || (contains(fromJSON('["2","4","6","8"]'), github.run_attempt) && 'macos-15' || 'macos-15-intel') }}
     steps:
       - uses: actions/checkout@v7
 

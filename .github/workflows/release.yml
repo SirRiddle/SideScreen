@@ -5,9 +5,7 @@ on:
     tags:
       - '[0-9]*'
   # Manual trigger: cut or re-run the release for an existing tag without
-  # moving it. The macOS job runs on GitHub's Intel runner by default, as in
-  # build-mac.yml: recent arm64 jobs failed to acquire a runner, and GitHub
-  # reported arm64 capacity constraints. The app is Universal either way.
+  # moving it.
   workflow_dispatch:
     inputs:
       tag:
@@ -15,23 +13,41 @@ on:
         required: false
         default: ''
       mac_runner:
-        description: 'Runner for the macOS build: Intel (default; arm64 runners are often unavailable) or arm64. Both are macOS 15 images, not identical ones; the app is Universal either way.'
+        description: 'Runner for the macOS build. "both" builds on Intel and arm64 at once and publishes one of them; the app is Universal either way.'
         type: choice
         options:
+          - both
           - macos-15-intel
           - macos-15
-        default: macos-15-intel
+        default: both
 
 permissions:
-  contents: write
+  contents: read
+
+# One run per version at a time: two would overwrite each other's files.
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
+  # GitHub drops a job that gets no runner within 15 minutes, and either macOS
+  # pool can be out of machines for an hour. So the build runs on both pools and
+  # create-release takes whichever arrives. When both are dropped,
+  # retry-mac-runner.yml starts the run again.
   build-mac:
-    runs-on: ${{ inputs.mac_runner || 'macos-15-intel' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(startsWith(inputs.mac_runner, 'macos-') && format('["{0}"]', inputs.mac_runner) || '["macos-15-intel","macos-15"]') }}
+    runs-on: ${{ matrix.runner }}
+    # One dropped pool must not fail a release the other pool delivered;
+    # create-release fails when neither did.
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          # refs/tags/: a branch of the same name must not win. A pushed tag is pinned to its commit.
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
 
       - name: Read version
         id: version
@@ -101,7 +117,7 @@ jobs:
       - name: Upload DMG
         uses: actions/upload-artifact@v7
         with:
-          name: macos-dmg
+          name: macos-dmg-${{ matrix.runner }}
           path: |
             *.dmg
             appcast.xml
@@ -111,7 +127,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          # refs/tags/: a branch of the same name must not win. A pushed tag is pinned to its commit.
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
 
       - name: Read version
         id: version
@@ -122,6 +139,7 @@ jobs:
         with:
           java-version: '17'
           distribution: 'temurin'
+          cache: gradle
 
       # Every release must carry the same signature or installed apps can't
       # update (scripts/setup_android_release_key.sh). Fails instead of
@@ -153,11 +171,19 @@ jobs:
 
   create-release:
     needs: [build-mac, build-android]
+    if: ${{ !cancelled() && needs.build-android.result == 'success' }}
     runs-on: ubuntu-latest
+    # Across versions too: "is this the newest?" and publishing go together.
+    concurrency:
+      group: publish-release
+      cancel-in-progress: false
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          # refs/tags/: a branch of the same name must not win. A pushed tag is pinned to its commit.
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
 
       - name: Read version
         id: version
@@ -180,6 +206,35 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           path: artifacts
+
+      # The appcast signs the exact DMG next to it, so both come from one build.
+      # An ad-hoc signed build has no appcast and is never picked.
+      - name: Pick one macOS build
+        run: |
+          for dir in artifacts/macos-dmg-*/; do
+            if [ -f "$dir/appcast.xml" ] && ls "$dir"/*.dmg >/dev/null 2>&1; then
+              echo "Publishing $dir"
+              mv "$dir" artifacts/macos-dmg
+              exit 0
+            fi
+          done
+          echo "::error::No macOS build arrived: see the build-mac jobs"
+          exit 1
+
+      # Sparkle reads releases/latest/download/appcast.xml, so a late run for an
+      # older tag must not become "latest".
+      - name: Is this the newest version?
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          released=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select(.draft or .prerelease | not) | .tag_name')
+          newest=$(printf '%s\n' "$released" "$VERSION" | grep -E '^[0-9]+(\.[0-9]+)*$' | sort -V | tail -1)
+          echo "newest version: $newest"
+          if [ "$newest" = "$VERSION" ]; then latest=true; else latest=false; fi
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
 
       - name: Generate changelog
         id: changelog
@@ -221,3 +276,4 @@ jobs:
             artifacts/android-apk/*.apk
           draft: false
           prerelease: false
+          make_latest: ${{ steps.latest.outputs.latest }}

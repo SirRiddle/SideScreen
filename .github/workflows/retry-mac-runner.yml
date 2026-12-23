@@ -1,0 +1,46 @@
+name: Retry without a Mac runner
+
+# GitHub drops a job that no hosted runner picks up within 15 minutes. That says
+# nothing about the code, so start the run again. A run in which any job really
+# failed is left alone, and so is one that someone cancelled.
+on:
+  workflow_run:
+    workflows: [Build macOS, Release]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  retry:
+    # Not only on failure: a release run without a macOS build could still end as a success.
+    # Only this repository's own runs: a fork's pull request does not get extra Mac time.
+    if: >-
+      ${{ github.event.workflow_run.conclusion != 'cancelled'
+      && github.event.workflow_run.run_attempt < 8
+      && github.event.workflow_run.head_repository.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Start the run again if every macOS job was dropped
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: repos/${{ github.repository }}/actions/runs/${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          # A dropped job is cancelled without ever having had a runner.
+          # create-release fails only as a result, so its failure does not count;
+          # if it published anyway, there is nothing left to do.
+          dropped=$(gh api "$RUN/attempts/$ATTEMPT/jobs?per_page=100" --jq '
+            any(.jobs[]; .name == "create-release" and .conclusion == "success") as $published
+            | [.jobs[] | select(.name != "create-release")]
+            | (map(select(any(.labels[]; startswith("macos")))) ) as $mac
+            | (. - $mac) as $rest
+            | ($published | not)
+              and ($mac | length > 0)
+              and ($mac | all(.conclusion == "cancelled" and ((.runner_name // "") == "")))
+              and ($rest | all(.conclusion == "success"))')
+          echo "every macOS job dropped, nothing else failed: $dropped"
+          [ "$dropped" = true ] || exit 0
+          now=$(gh api "$RUN" --jq '"\(.status) \(.run_attempt)"')
+          [ "$now" = "completed $ATTEMPT" ] || { echo "already started again: $now"; exit 0; }
+          gh api -X POST "$RUN/rerun"

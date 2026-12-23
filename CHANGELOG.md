@@ -9,8 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+---
+
+<a id="1.2.2"></a>
+## [1.2.2] - 2026-12-23
+
+A small Android fix for jittery USB streams. The Mac app is the same as 1.2.1 apart from its version number.
+
 ### Fixed
 - **Android: USB streams ask for the tablet's fastest refresh rate.** Only WiFi streams did, and only if the panel was running slower when they connected. Both now ask for the fastest rate at the current resolution, even when it is already active. The system can still overrule that: a OnePlus Pad 3 on OxygenOS was seen dropping to 50 Hz about 3 seconds after the last touch.
+
+### Upgrading
+- **Android:** updates 1.2.0 or 1.2.1 in place.
+- **Mac:** Side Screen's updater offers this version, but it brings no Mac changes.
+- **Both apps** work with older versions of the other: this release does not change the wire protocol.
 
 ---
 

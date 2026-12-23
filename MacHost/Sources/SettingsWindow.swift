@@ -528,7 +528,7 @@ struct SettingsView: View {
                                         .font(.system(size: 11))
                                         .foregroundColor(.secondary)
                                     Spacer()
-                                    TextField("Port", value: $settings.port, format: .number)
+                                    TextField("Port", value: $settings.port, format: .number.grouping(.never))
                                         .textFieldStyle(.roundedBorder)
                                         .frame(width: 80)
                                         .disabled(settings.isRunning)

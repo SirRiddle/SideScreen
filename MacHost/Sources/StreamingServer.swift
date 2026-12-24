@@ -209,9 +209,14 @@ class StreamingServer {
     /// frameQueue-confined: number of frame sends currently handed to
     /// Network.framework without a completion.
     private var sendInFlight = 0
-    /// Bumped per accepted connection; completion accounting from a superseded
-    /// connection is ignored so it cannot corrupt the current session's count.
-    private let generationLock = OSAllocatedUnfairLock(initialState: UInt64(0))
+    /// Where frames go: nil until the client is ready for them. The generation
+    /// is bumped per accepted connection, so frames and completions that belong
+    /// to a superseded one are ignored and cannot corrupt the current session.
+    private struct SendTarget {
+        var generation: UInt64 = 0
+        var connection: NWConnection?
+    }
+    private let sendTarget = OSAllocatedUnfairLock(initialState: SendTarget())
     // Whether host wants to receive touch events from client. Ping/pong is
     // handled regardless. When false, incoming touch frames are dropped
     // immediately without parsing or dispatching to main queue.
@@ -283,6 +288,7 @@ class StreamingServer {
     private var isReceiving = false
     private var isStopped = false
     private var connectionReady = false
+    /// frameQueue-confined: this client has not been sent a keyframe yet.
     private var waitingForSyncFrame = false
     private var clientSupportsFrameMetadata = false
     private var clientIsAvcOnly = false
@@ -412,6 +418,14 @@ class StreamingServer {
     /// a peer that fails or never finishes admission costs the user nothing.
     private var pendingConnection: NWConnection?
 
+    /// Whether a connection's end was reported. One per connection, so a late
+    /// callback of a replaced one can't use up the report of its successor.
+    /// Confined to networkQueue.
+    private final class ClientEnd {
+        var reported = false
+    }
+    private var currentClientEnd = ClientEnd()
+
     private func handleConnection(_ newConnection: NWConnection) {
         debugLog("New connection incoming...")
 
@@ -431,13 +445,18 @@ class StreamingServer {
         }
         pendingConnection = nil
 
-        // Clean up old connection properly
+        // Clean up old connection properly. Its end is reported here, before the
+        // new client starts: its own "cancelled" arrives late, and would pause
+        // the capture under the new client.
+        connectionReady = false
         if let oldConnection = connection {
             isReceiving = false
             oldConnection.cancel()
+            reportClientGone(currentClientEnd)
         }
+        let clientEnd = ClientEnd()
+        currentClientEnd = clientEnd
 
-        connectionReady = false
         clientSupportsFrameMetadata = false
         clientIsAvcOnly = false
         clientDecodeLimits = nil
@@ -447,27 +466,48 @@ class StreamingServer {
         handshakeDeviceName = nil
         startupPrepared = false
         startupHeld = false
-        waitingForSyncFrame = true
-        generationLock.withLock { $0 &+= 1 }
+        sendTarget.withLock { target in
+            target.generation &+= 1
+            target.connection = nil
+        }
+        // The old connection's sends complete under the old generation and are
+        // not counted, so a frame that was in flight has to be written off here.
+        // Otherwise the sender looks busy forever and no frame is encoded again.
+        frameQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.waitingForSyncFrame = true
+            self.droppedFrames = 0
+            self.sendInFlight = 0
+            self.onSendIdleChanged?(true)
+        }
         inputBuffer.removeAll(keepingCapacity: true)
         connection = newConnection
-        droppedFrames = 0
 
         newConnection.stateUpdateHandler = { [weak self] state in
-            debugLog("Connection state: \(state)")
+            guard let self = self else { return }
+            debugLog("Connection state: \(state)\(clientEnd.reported ? " (replaced or already gone)" : "")")
             switch state {
             case .ready:
-                self?.onConnectionReady(newConnection)
+                guard self.connection === newConnection else { return }
+                self.onConnectionReady(newConnection)
             case .failed(let error):
                 debugLog("Connection failed: \(error)")
-                self?.onClientDisconnected?()
+                self.reportClientGone(clientEnd)
             case .cancelled:
                 debugLog("Connection cancelled")
-                self?.onClientDisconnected?()
+                self.reportClientGone(clientEnd)
             default:
                 break
             }
         }
+    }
+
+    /// Once per connection: "failed" is followed by "cancelled", and a client
+    /// that left by itself is still the current one when the next arrives.
+    private func reportClientGone(_ end: ClientEnd) {
+        guard !end.reported else { return }
+        end.reported = true
+        onClientDisconnected?()
     }
 
     // MARK: - Admission while a client streams (issue #69)
@@ -653,6 +693,7 @@ class StreamingServer {
         debugLog("Client connected - sending display config first")
         sendDisplaySize()
         connectionReady = true
+        sendTarget.withLock { $0.connection = conn }
         debugLog("Connection ready for frames (metadata=\(clientSupportsFrameMetadata ? "on" : "off"), codec=\(codec))")
         onClientConnected?()
     }
@@ -1143,23 +1184,27 @@ class StreamingServer {
     }
 
     func sendFrame(_ data: Data, timestamp: UInt64, isKeyframe: Bool = false) {
-        guard let connection = connection, !isStopped, connectionReady else { return }
-
-        // With short-GOP encoding, a fresh client must start on a keyframe —
-        // sending P-frames before the first IDR would feed garbage to its decoder.
-        if waitingForSyncFrame {
-            guard isKeyframe else {
-                droppedFrames += 1
-                return
-            }
-            waitingForSyncFrame = false
-            debugLog("First keyframe sent to new client")
-        }
+        let target = sendTarget.withLock { $0 }
+        guard let connection = target.connection, !isStopped else { return }
+        let gen = target.generation
 
         // Bounded by age: under sustained uplink congestion NWConnection would
         // otherwise buffer unboundedly and show the user increasingly stale video.
         frameQueue.async { [weak self] in
-            guard let self = self else { return }
+            // Encoded for a client that has been replaced since: must not open the
+            // new client's keyframe gate or count as its send.
+            guard let self = self, self.sendTarget.withLock({ $0.generation }) == gen else { return }
+
+            // With short-GOP encoding, a fresh client must start on a keyframe —
+            // sending P-frames before the first IDR would feed garbage to its decoder.
+            if self.waitingForSyncFrame {
+                guard isKeyframe else {
+                    self.droppedFrames += 1
+                    return
+                }
+                self.waitingForSyncFrame = false
+                debugLog("First keyframe sent to new client")
+            }
 
             let sendAge = DispatchTime.now().uptimeNanoseconds - timestamp
             if !isKeyframe && sendAge > Self.maxFrameSendAgeNs {
@@ -1177,7 +1222,6 @@ class StreamingServer {
 
             let packet = self.makeFramePacket(data, timestamp: timestamp, isKeyframe: isKeyframe)
 
-            let gen = self.generationLock.withLock { $0 }
             self.sendInFlight += 1
             if self.sendInFlight == 1 {
                 self.onSendIdleChanged?(false)
@@ -1188,7 +1232,7 @@ class StreamingServer {
                 // superseded connection (generation mismatch).
                 self?.frameQueue.async { [weak self] in
                     guard let self = self else { return }
-                    guard self.generationLock.withLock({ $0 }) == gen else { return }
+                    guard self.sendTarget.withLock({ $0.generation }) == gen else { return }
                     if error != nil {
                         self.droppedFrames += 1
                     }
@@ -1276,6 +1320,7 @@ class StreamingServer {
     func stop() {
         isStopped = true
         isReceiving = false
+        sendTarget.withLock { $0.connection = nil }
 
         // Wait for pending operations before cancelling
         frameQueue.sync {}

@@ -39,18 +39,15 @@ import com.google.android.material.button.MaterialButton
 import com.google.android.material.slider.Slider
 import com.google.android.material.switchmaterial.SwitchMaterial
 import com.sidescreen.app.databinding.ActivityMainBinding
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.net.InetSocketAddress
-import java.net.Socket
 
 private fun mainDiag(msg: String) = DiagLog.log("MA", msg)
-
-/** Longest a wireless dial can take: a Wi-Fi address, three VPN ones, a retry and the handshake. */
-private const val MAX_DIAL_WAIT_MS = 35_000
 
 class MainActivity : AppCompatActivity() {
     private lateinit var wirelessController: WirelessTabController
@@ -58,8 +55,12 @@ class MainActivity : AppCompatActivity() {
     private val cameraPerm by lazy { CameraPermissionManager(this) }
     private lateinit var binding: ActivityMainBinding
     private lateinit var prefs: PreferencesManager
-    private var videoDecoder: VideoDecoder? = null
-    private var streamClient: StreamClient? = null
+
+    @Volatile private var videoDecoder: VideoDecoder? = null // read by the receive thread for every frame
+
+    /** Every connect goes through here, so events from a replaced attempt can't touch the current one. */
+    private val attempts = ConnectionAttempts<StreamClient>()
+    private val streamClient: StreamClient? get() = attempts.current?.client
 
     /** In-flight code-pairing attempt (issue #35); cancelled when its dialog closes. */
     private var pairingJob: Job? = null
@@ -116,9 +117,9 @@ class MainActivity : AppCompatActivity() {
     private var checklistRequested = false
     private var activityStarted = false
     private var checklistProbeJob: kotlinx.coroutines.Job? = null
+    private var checklistProbeSocket: SocketSlot? = null
 
-    @Volatile private var connectInFlight = false
-    private var isConnected = false // Track connection state to prevent checklist conflicts
+    private val isConnected get() = attempts.isLive // also keeps the checklist off a live stream
     private var activeSettingsDialog: Dialog? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -445,7 +446,6 @@ class MainActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
 
-            updateStatus("Connecting...")
             connect(host, port)
         }
 
@@ -962,9 +962,7 @@ class MainActivity : AppCompatActivity() {
     private fun warnIfAvcOnlyWithoutNegotiation() {
         if (!CodecCapabilities.hasHevcDecoder && streamClient?.codecNegotiated != true) {
             mainDiag("AVC-only device but Mac did not negotiate codec — Mac app too old")
-            runOnUiThread {
-                updateStatus("This device has no HEVC decoder. Update the SideScreen Mac app to enable H.264 support.")
-            }
+            updateStatus("This device has no HEVC decoder. Update the SideScreen Mac app to enable H.264 support.")
         }
     }
 
@@ -978,19 +976,17 @@ class MainActivity : AppCompatActivity() {
     private fun onStreamCodecSelected(isHevc: Boolean) {
         val expectedMime =
             if (isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
-        runOnUiThread {
-            val dec = videoDecoder
-            when {
-                dec == null -> {
-                    mainDiag("Codec selected ($expectedMime) — initializing deferred decoder")
-                    initializeDecoderForCurrentSurface()
-                }
-                dec.mime != expectedMime -> {
-                    mainDiag("Stream codec is $expectedMime but decoder is ${dec.mime} — recreating")
-                    dec.release()
-                    videoDecoder = null
-                    initializeDecoderForCurrentSurface()
-                }
+        val dec = videoDecoder
+        when {
+            dec == null -> {
+                mainDiag("Codec selected ($expectedMime) — initializing deferred decoder")
+                initializeDecoderForCurrentSurface()
+            }
+            dec.mime != expectedMime -> {
+                mainDiag("Stream codec is $expectedMime but decoder is ${dec.mime} — recreating")
+                dec.release()
+                videoDecoder = null
+                initializeDecoderForCurrentSurface()
             }
         }
     }
@@ -1065,56 +1061,21 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     MediaFormat.MIMETYPE_VIDEO_HEVC
                 }
-            videoDecoder = VideoDecoder(surface, displayObj, displayWidth, displayHeight, mime)
-            videoDecoder?.onFrameDecoded = { buffer ->
-                streamClient?.releaseBuffer(buffer)
+            // Bound to this client: a new attempt always gets a new decoder (resetStreamState).
+            val client = streamClient
+            val decoder = VideoDecoder(surface, displayObj, displayWidth, displayHeight, mime)
+            decoder.onFrameDecoded = { buffer ->
+                client?.releaseBuffer(buffer)
             }
-            videoDecoder?.onKeyframeRequired = { force, reason ->
-                streamClient?.requestKeyframe(force = force, reason = reason)
+            decoder.onKeyframeRequired = { force, reason ->
+                client?.requestKeyframe(force = force, reason = reason)
             }
-            videoDecoder?.onDecoderStalled = {
-                // Auto-recovery before nagging: a decoder that accepts many frames
-                // without output can often be revived by a rebuild + fresh IDR.
-                // Once per session; the encore gets the toast below.
-                if (!stallRecoveryAttempted) {
-                    stallRecoveryAttempted = true
-                    mainDiag("Decoder stalled — attempting rebuild + forced IDR")
-                    try {
-                        videoDecoder?.release()
-                        videoDecoder = null
-                    } catch (_: Exception) {
-                    }
-                    runOnUiThread { initializeDecoderForCurrentSurface() }
-                } else {
-                    // Black screen with live stats: tell the user why instead of
-                    // staying silent (issue #41). Toast renders above the (black)
-                    // SurfaceView; the settings panel is hidden while streaming.
-                    // The sustainable size, not the decoder's advertised one — that is typically far
-                    // above anything it can really output, which made this message actively misleading.
-                    val panel = PanelGeometry.of(displayObj)
-                    val cap =
-                        panel?.let {
-                            CodecCapabilities.maxStreamSize(
-                                mime,
-                                it.width,
-                                it.height,
-                                CodecCapabilities.REFERENCE_FPS,
-                            )
-                        }
-                    runOnUiThread {
-                        val capText = cap?.let { " (max ~${it.first}×${it.second})" } ?: ""
-                        android.widget.Toast
-                            .makeText(
-                                this,
-                                "No video output — the stream resolution may exceed " +
-                                    "this tablet's decoder limit$capText. " +
-                                    "Lower the resolution or refresh rate, or disable HiDPI, on the Mac.",
-                                android.widget.Toast.LENGTH_LONG,
-                            ).show()
-                    }
-                }
+            decoder.onDecoderStalled = {
+                // A decoder that has been replaced must not use up the new one's recovery.
+                runOnUiThread { if (videoDecoder === decoder) recoverStalledDecoder(mime, displayObj) }
             }
-            streamClient?.requestKeyframe(force = true, reason = "decoder initialized")
+            videoDecoder = decoder // only now: frames may arrive as soon as it is visible
+            client?.requestKeyframe(force = true, reason = "decoder initialized")
             mainDiag("Decoder initialized OK ${displayWidth}x$displayHeight mime=$mime, texture=$useTextureView")
             log("✅ Decoder initialized ${displayWidth}x$displayHeight $mime (${displayObj?.refreshRate ?: 60f}Hz)")
         } catch (e: Exception) {
@@ -1135,6 +1096,42 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    /**
+     * Auto-recovery before nagging: a decoder that accepts many frames without output can often
+     * be revived by a rebuild + fresh IDR. Once per session; the encore gets the toast.
+     */
+    private fun recoverStalledDecoder(
+        mime: String,
+        displayObj: Display?,
+    ) {
+        if (!stallRecoveryAttempted) {
+            stallRecoveryAttempted = true
+            mainDiag("Decoder stalled — attempting rebuild + forced IDR")
+            videoDecoder?.release()
+            videoDecoder = null
+            initializeDecoderForCurrentSurface()
+            return
+        }
+        // Black screen with live stats: tell the user why instead of
+        // staying silent (issue #41). Toast renders above the (black)
+        // SurfaceView; the settings panel is hidden while streaming.
+        // The sustainable size, not the decoder's advertised one — that is typically far
+        // above anything it can really output, which made this message actively misleading.
+        val cap =
+            PanelGeometry.of(displayObj)?.let {
+                CodecCapabilities.maxStreamSize(mime, it.width, it.height, CodecCapabilities.REFERENCE_FPS)
+            }
+        val capText = cap?.let { " (max ~${it.first}×${it.second})" } ?: ""
+        android.widget.Toast
+            .makeText(
+                this,
+                "No video output — the stream resolution may exceed " +
+                    "this tablet's decoder limit$capText. " +
+                    "Lower the resolution or refresh rate, or disable HiDPI, on the Mac.",
+                android.widget.Toast.LENGTH_LONG,
+            ).show()
     }
 
     /**
@@ -1199,15 +1196,24 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Wire up all StreamClient callbacks. Used by both USB connect() and wireless connectWireless().
+     * Wire up all StreamClient callbacks, for USB and wireless alike. They run on the client's
+     * own threads, so each re-checks on the main thread that [attempt] still counts.
      */
-    private fun setupStreamClientCallbacks() {
-        streamClient?.onFrameReceived = { frameData, frameSize, timestamp, isKeyframe ->
+    private fun wireClient(attempt: ConnectionAttempts.Attempt<StreamClient>) {
+        val client = attempt.client
+
+        fun onMain(action: () -> Unit) = runOnUiThread { if (attempts.owns(attempt)) action() }
+
+        client.onFrameReceived = { frameData, frameSize, timestamp, isKeyframe ->
+            // Read before the ownership check: a newer attempt's decoder only exists once this
+            // attempt has lost ownership.
             val dec = videoDecoder
-            if (dec != null) {
+            if (!attempts.owns(attempt)) {
+                client.releaseBuffer(frameData)
+            } else if (dec != null) {
                 dec.decode(frameData, frameSize, timestamp, isKeyframe)
             } else {
-                streamClient?.releaseBuffer(frameData)
+                client.releaseBuffer(frameData)
                 // Normal while backgrounded (surface gone, decoder released) and on AVC-only
                 // devices before codec negotiation: log the first drop and then every 300th,
                 // not every frame — each line is a disk append (issue #74).
@@ -1218,110 +1224,174 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        videoDecoder?.onFrameDecoded = { buffer ->
-            streamClient?.releaseBuffer(buffer)
-        }
-
-        streamClient?.onLatencyMeasured = { rttMs ->
-            runOnUiThread {
+        client.onLatencyMeasured = { rttMs ->
+            onMain {
                 lastRttMs = rttMs.toFloat()
                 binding.latencyText.text = latencyLine(rttMs)
             }
         }
-        streamClient?.onConnectionStatus = { connected ->
-            connectInFlight = false
-            runOnUiThread {
-                isConnected = connected
-                applyHighRefreshMode(connected)
-                if (!connected) {
-                    stallRecoveryAttempted = false
-                }
-                if (connected) {
-                    updateStatus("Connected - Streaming active")
-                } else {
-                    updateStatus("Disconnected")
-                }
-                binding.connectButton.isEnabled = !connected
-                binding.disconnectButton.isEnabled = connected
-                binding.statusIndicator.setBackgroundResource(
-                    if (connected) android.R.color.holo_green_light else android.R.color.holo_red_light,
-                )
-                if (connected) {
-                    startPingTimer()
-                    stopChecklistUpdates()
-                    enableFullscreenMode()
-                    binding.settingsPanel.visibility = View.GONE
-                    applySettingsButtonVisibility()
-                    restoreSettingsButtonPosition()
-                    updateOverlayVisibility(prefs.showStatsOverlay)
-                    // For wireless mode, transition controller to CONNECTED here —
-                    // not in MainActivity.connectWireless's coroutine after the
-                    // receive loop returns (that runs AFTER disconnect, causing
-                    // a stale CONNECTED transition that hides the PAIRED_IDLE UI).
-                    if (prefs.connectionMode == ConnectionMode.WIRELESS) {
-                        val entry = pairedHostStorage.load()
-                        wirelessController.onConnectSuccess(
-                            entry?.macName ?: "Mac",
-                            // The address that answered, which is the VPN one away from home.
-                            streamClient?.connectedHost ?: entry?.host ?: "—",
-                        )
-                    }
-                } else {
-                    stopPingTimer()
-                    disableFullscreenMode()
-                    resetOrientationToSensor()
-                    binding.settingsPanel.visibility = View.VISIBLE
-                    binding.settingsButton.visibility = View.GONE
-                    binding.statusBar.visibility = View.GONE
-                    val mode = prefs.connectionMode
-                    val willTransition = mode == ConnectionMode.WIRELESS
-                    android.util.Log.i(
-                        "MainActivity",
-                        "onConnectionStatus(false) — mode=$mode, willTransition=$willTransition",
-                    )
-                    if (mode == ConnectionMode.WIRELESS) {
-                        // Don't restart checklist (it conflicts with wireless on Mac).
-                        // Tell wireless controller to show the idle/reconnect UI.
-                        wirelessController.onStreamDisconnected()
-                    } else {
-                        log("📋 Restarting checklist updates")
-                        startChecklistUpdates()
-                    }
-                    maybeScheduleReconnect()
-                }
+
+        client.onConnectionStatus = { connected ->
+            runOnUiThread { if (connected) onAttemptConnected(attempt) else onAttemptEnded(attempt) }
+        }
+
+        client.onDesktopSize = { w, h ->
+            onMain {
+                desktopWidth = w
+                desktopHeight = h
+                updateResolutionOverlay()
             }
         }
 
-        streamClient?.onDesktopSize = { w, h ->
-            desktopWidth = w
-            desktopHeight = h
-            runOnUiThread { updateResolutionOverlay() }
-        }
+        client.onCodecSelected = { isHevc -> onMain { onStreamCodecSelected(isHevc) } }
 
-        streamClient?.onCodecSelected = { isHevc -> onStreamCodecSelected(isHevc) }
-
-        streamClient?.onDisplaySize = { width, height, rotation, flipHorizontal, flipVertical ->
-            mainDiag("onDisplaySize: ${width}x$height @ $rotation°, h=$flipHorizontal, v=$flipVertical")
-            warnIfAvcOnlyWithoutNegotiation()
-            displayWidth = width
-            displayHeight = height
-            displayRotation = rotation
-            displayFlipHorizontal = flipHorizontal
-            displayFlipVertical = flipVertical
-            runOnUiThread {
+        client.onDisplaySize = { width, height, rotation, flipHorizontal, flipVertical ->
+            onMain {
+                mainDiag("onDisplaySize: ${width}x$height @ $rotation°, h=$flipHorizontal, v=$flipVertical")
+                warnIfAvcOnlyWithoutNegotiation()
+                displayWidth = width
+                displayHeight = height
+                displayRotation = rotation
+                displayFlipHorizontal = flipHorizontal
+                displayFlipVertical = flipVertical
                 updateResolutionOverlay()
                 applyRotation(rotation, flipHorizontal, flipVertical)
                 initializeDecoderForCurrentSurface()
+                log("Display: ${width}x$height @ $rotation°")
             }
-            log("Display: ${width}x$height @ $rotation°")
         }
 
-        streamClient?.onStats = { fps, mbps ->
-            runOnUiThread {
+        client.onStats = { fps, mbps ->
+            onMain {
                 binding.fpsText.text = String.format("%.1f", fps)
                 binding.bitrateText.text = String.format("%.1f Mbps", mbps)
             }
         }
+    }
+
+    /**
+     * Main thread. Makes [client] the current attempt, wired up but not yet connecting, and shuts
+     * down the one it replaces. Connect on the returned attempt's client, never on [streamClient].
+     */
+    private fun beginAttempt(
+        client: StreamClient,
+        mode: ConnectionMode,
+    ): ConnectionAttempts.Attempt<StreamClient> {
+        cancelChecklistProbe()
+        val attempt = attempts.prepare(client, mode)
+        wireClient(attempt)
+        val replaced = attempts.begin(attempt)
+        mainDiag("Connecting: $attempt, replaced=$replaced")
+        resetStreamState()
+        // The replaced attempt no longer reports its own end, so its UI is taken down here.
+        // Otherwise it would still read "connected" if this attempt fails.
+        if (replaced?.wasLive == true) showDisconnectedUi()
+        if (replaced?.mode == ConnectionMode.WIRELESS && mode != ConnectionMode.WIRELESS) {
+            wirelessController.onStreamDisconnected()
+        }
+        updateConnectButtons()
+        return attempt
+    }
+
+    private fun onAttemptConnected(attempt: ConnectionAttempts.Attempt<StreamClient>) {
+        if (!attempts.connected(attempt)) {
+            mainDiag("Ignored late connect of $attempt, current is ${attempts.current}")
+            return
+        }
+        mainDiag("Connected: $attempt")
+        applyHighRefreshMode(true)
+        updateStatus("Connected - Streaming active")
+        updateConnectButtons()
+        binding.statusIndicator.setBackgroundResource(android.R.color.holo_green_light)
+        startPingTimer(attempt.client)
+        stopChecklistUpdates()
+        enableFullscreenMode()
+        binding.settingsPanel.visibility = View.GONE
+        applySettingsButtonVisibility()
+        restoreSettingsButtonPosition()
+        updateOverlayVisibility(prefs.showStatsOverlay)
+        // Not in connectWireless()'s coroutine after the receive loop returns: that runs AFTER
+        // disconnect, and a CONNECTED transition there would hide the PAIRED_IDLE UI.
+        if (attempt.mode == ConnectionMode.WIRELESS) {
+            val entry = pairedHostStorage.load()
+            wirelessController.onConnectSuccess(
+                entry?.macName ?: "Mac",
+                // The address that answered, which is the VPN one away from home.
+                attempt.client.connectedHost,
+            )
+        }
+    }
+
+    /** The stream dropped, a USB connect failed, or the user disconnected. */
+    private fun onAttemptEnded(attempt: ConnectionAttempts.Attempt<StreamClient>) {
+        if (!attempts.ended(attempt)) {
+            // The receive loop reports its end a second time after an explicit close.
+            if (attempt !== attempts.current) {
+                mainDiag("Ignored late disconnect of $attempt, current is ${attempts.current}")
+            }
+            return
+        }
+        mainDiag("Ended: $attempt")
+        showDisconnectedUi()
+        updateConnectButtons()
+        if (attempt.mode == ConnectionMode.WIRELESS) wirelessController.onStreamDisconnected()
+        resumeChecklistOnUsbTab()
+        maybeScheduleReconnect()
+    }
+
+    /** Wireless only: USB failures arrive through [onAttemptEnded]. */
+    private fun onWirelessConnectFailed(
+        attempt: ConnectionAttempts.Attempt<StreamClient>,
+        error: StreamClient.WirelessConnectError,
+    ) {
+        if (!attempts.ended(attempt)) {
+            mainDiag("Ignored late error of $attempt, current is ${attempts.current}: ${error.message}")
+            return
+        }
+        mainDiag("Failed: $attempt: ${error.message}")
+        updateConnectButtons()
+        resumeChecklistOnUsbTab()
+        wirelessController.onConnectError(error)
+    }
+
+    /** Undo what [onAttemptConnected] did to the screen. */
+    private fun showDisconnectedUi() {
+        stopPingTimer()
+        applyHighRefreshMode(false)
+        disableFullscreenMode()
+        resetOrientationToSensor()
+        updateStatus("Disconnected")
+        binding.statusIndicator.setBackgroundResource(android.R.color.holo_red_light)
+        binding.settingsPanel.visibility = View.VISIBLE
+        binding.settingsButton.visibility = View.GONE
+        binding.statusBar.visibility = View.GONE
+    }
+
+    /** The checklist probe fights a wireless session for the Mac's client slot, so only on the USB tab. */
+    private fun resumeChecklistOnUsbTab() {
+        if (prefs.connectionMode == ConnectionMode.USB) startChecklistUpdates()
+    }
+
+    /** A pending USB attempt can't be restarted by tapping again; a pending wireless one can be replaced. */
+    private fun updateConnectButtons() {
+        val usbPending = attempts.isPending && attempts.current?.mode == ConnectionMode.USB
+        binding.connectButton.isEnabled = !isConnected && !usbPending
+        binding.disconnectButton.isEnabled = isConnected
+    }
+
+    /** Forget the previous stream. The next one sends its own config before its first frame. */
+    private fun resetStreamState() {
+        videoDecoder?.release()
+        videoDecoder = null
+        stallRecoveryAttempted = false
+        displayWidth = 0
+        displayHeight = 0
+        desktopWidth = 0
+        desktopHeight = 0
+        displayFlipHorizontal = false
+        displayFlipVertical = false
+        binding.textureView.visibility = View.GONE
+        applyTextureTransform()
     }
 
     /**
@@ -1420,7 +1490,7 @@ class MainActivity : AppCompatActivity() {
                                     else -> "Connection error — try again."
                                 },
                             )
-                        } catch (e: kotlinx.coroutines.CancellationException) {
+                        } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
                             log("Code pairing failed unexpectedly: ${e.message}")
@@ -1444,31 +1514,22 @@ class MainActivity : AppCompatActivity() {
         macName: String,
         altHosts: List<String> = emptyList(),
     ) {
+        log("Connecting wirelessly to $host:$port...")
+        val attempt = beginAttempt(StreamClient(host, port, applicationContext, altHosts), ConnectionMode.WIRELESS)
         lifecycleScope.launch(Dispatchers.IO) {
-            try {
-                log("Connecting wirelessly to $host:$port...")
-                streamClient = StreamClient(host, port, applicationContext, altHosts)
-                setupStreamClientCallbacks()
-                connectInFlight = true
+            val error =
                 try {
-                    streamClient?.connectWireless(token, deviceName)
-                } finally {
-                    connectInFlight = false
+                    attempt.client.connectWireless(token, deviceName)
+                    return@launch // streamed and ended; onAttemptEnded has handled it
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: StreamClient.WirelessConnectError) {
+                    e
+                } catch (e: Exception) {
+                    mainDiag("Wireless connect failed: ${e.message}")
+                    StreamClient.WirelessConnectError.NetworkUnreachable
                 }
-                // NOTE: onConnectSuccess is fired from the onConnectionStatus(true)
-                // listener (above) right after handshake OK — not here. This line
-                // would otherwise run AFTER the receive loop exits, i.e. AFTER
-                // disconnect, incorrectly transitioning back to CONNECTED.
-            } catch (e: StreamClient.WirelessConnectError) {
-                runOnUiThread {
-                    wirelessController.onConnectError(e)
-                }
-            } catch (e: Exception) {
-                log("Wireless connect failed: ${e.message}")
-                runOnUiThread {
-                    wirelessController.onConnectError(StreamClient.WirelessConnectError.NetworkUnreachable)
-                }
-            }
+            runOnUiThread { onWirelessConnectFailed(attempt, error) }
         }
     }
 
@@ -1476,135 +1537,14 @@ class MainActivity : AppCompatActivity() {
         host: String,
         port: Int,
     ) {
+        log("Connecting to $host:$port...")
+        val attempt = beginAttempt(StreamClient(host, port, applicationContext), ConnectionMode.USB)
+        updateStatus("Connecting...")
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                log("Connecting to $host:$port...")
-
-                streamClient = StreamClient(host, port, applicationContext)
-                streamClient?.onFrameReceived = { frameData, frameSize, timestamp, isKeyframe ->
-                    val dec = videoDecoder
-                    if (dec != null) {
-                        dec.decode(frameData, frameSize, timestamp, isKeyframe)
-                    } else {
-                        streamClient?.releaseBuffer(frameData)
-                    }
-                }
-
-                // Wire up buffer release callback for buffer pooling
-                // When decode completes, buffer is returned to StreamClient's pool
-                videoDecoder?.onFrameDecoded = { buffer ->
-                    streamClient?.releaseBuffer(buffer)
-                }
-                videoDecoder?.onKeyframeRequired = { force, reason ->
-                    streamClient?.requestKeyframe(force = force, reason = reason)
-                }
-
-                // Latency measurement via ping/pong
-                streamClient?.onLatencyMeasured = { rttMs ->
-                    runOnUiThread {
-                        lastRttMs = rttMs.toFloat()
-                        binding.latencyText.text = latencyLine(rttMs)
-                    }
-                }
-                streamClient?.onConnectionStatus = { connected ->
-                    connectInFlight = false
-                    runOnUiThread {
-                        // Update connection state flag
-                        isConnected = connected
-                        applyHighRefreshMode(connected)
-
-                        if (connected) {
-                            updateStatus("Connected - Streaming active")
-                        } else {
-                            updateStatus("Disconnected")
-                        }
-
-                        binding.connectButton.isEnabled = !connected
-                        binding.disconnectButton.isEnabled = connected
-
-                        // Update status indicator color
-                        binding.statusIndicator.setBackgroundResource(
-                            if (connected) {
-                                android.R.color.holo_green_light
-                            } else {
-                                android.R.color.holo_red_light
-                            },
-                        )
-
-                        if (connected) {
-                            // Start periodic ping for latency measurement
-                            startPingTimer()
-
-                            // Stop checklist updates when connected (prevents socket conflicts)
-                            stopChecklistUpdates()
-
-                            // Enter fullscreen mode when connected
-                            enableFullscreenMode()
-
-                            binding.settingsPanel.visibility = View.GONE
-                            applySettingsButtonVisibility()
-                            restoreSettingsButtonPosition()
-                            updateOverlayVisibility(prefs.showStatsOverlay)
-                        } else {
-                            // Stop ping timer
-                            stopPingTimer()
-
-                            // Exit fullscreen mode when disconnected
-                            disableFullscreenMode()
-
-                            // Reset to follow device sensor when disconnected
-                            resetOrientationToSensor()
-
-                            binding.settingsPanel.visibility = View.VISIBLE
-                            binding.settingsButton.visibility = View.GONE
-                            binding.statusBar.visibility = View.GONE
-
-                            // Restart checklist updates immediately
-                            log("📋 Restarting checklist updates")
-                            maybeScheduleReconnect()
-                            startChecklistUpdates()
-                        }
-                    }
-                }
-
-                streamClient?.onCodecSelected = { isHevc -> onStreamCodecSelected(isHevc) }
-
-                streamClient?.onDesktopSize = { w, h ->
-                    desktopWidth = w
-                    desktopHeight = h
-                    runOnUiThread { updateResolutionOverlay() }
-                }
-
-                streamClient?.onDisplaySize = { width, height, rotation, flipHorizontal, flipVertical ->
-                    mainDiag("onDisplaySize: ${width}x$height @ $rotation°, h=$flipHorizontal, v=$flipVertical")
-                    warnIfAvcOnlyWithoutNegotiation()
-                    displayWidth = width
-                    displayHeight = height
-                    displayRotation = rotation
-                    displayFlipHorizontal = flipHorizontal
-                    displayFlipVertical = flipVertical
-
-                    runOnUiThread {
-                        updateResolutionOverlay()
-                        applyRotation(rotation, flipHorizontal, flipVertical)
-                        initializeDecoderForCurrentSurface()
-                    }
-                    log("Display: ${width}x$height @ $rotation°")
-                }
-
-                streamClient?.onStats = { fps, mbps ->
-                    runOnUiThread {
-                        binding.fpsText.text = String.format("%.1f", fps)
-                        binding.bitrateText.text = String.format("%.1f Mbps", mbps)
-                    }
-                }
-
-                connectInFlight = true
-                try {
-                    streamClient?.connect()
-                } finally {
-                    connectInFlight = false
-                }
+                attempt.client.connect()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 val errorMessage =
                     when {
@@ -1627,8 +1567,13 @@ class MainActivity : AppCompatActivity() {
                                 "• Check USB connection\n• Run: adb reverse tcp:$port tcp:$port"
                         }
                     }
-                updateStatus("Connection failed")
-                showError(errorMessage)
+                runOnUiThread {
+                    if (attempts.owns(attempt)) {
+                        onAttemptEnded(attempt)
+                        updateStatus("Connection failed")
+                        showError(errorMessage)
+                    }
+                }
             }
         }
     }
@@ -1637,6 +1582,8 @@ class MainActivity : AppCompatActivity() {
      * Involuntary-drop recovery: a Mac-side restart (Gaming Boost toggle, mode
      * switch) or brief network flap tears down the socket; retry the same
      * transport with 750ms spacing until the user intervenes or it succeeds.
+     * Never starts a try while an attempt, its own or the user's, is still pending: a wireless one
+     * that tries several addresses can take far longer than the usual pause.
      */
     private fun maybeScheduleReconnect() {
         if (userInitiatedDisconnect) return
@@ -1650,17 +1597,15 @@ class MainActivity : AppCompatActivity() {
                     attempt++
                     kotlinx.coroutines.delay(750)
                     if (isConnected || userInitiatedDisconnect) break
-                    if (prefs.connectionMode == ConnectionMode.USB) {
-                        binding.connectButton.performClick()
-                    } else {
-                        wirelessController.reconnectNow()
+                    if (!attempts.isPending) {
+                        if (prefs.connectionMode == ConnectionMode.USB) {
+                            binding.connectButton.performClick()
+                        } else {
+                            wirelessController.reconnectNow()
+                        }
                     }
                     var waited = 0
-                    // Wait for a dial that is still running: trying several addresses can take
-                    // longer than the usual pause, and a second dial would compete with it.
-                    while (!isConnected && !userInitiatedDisconnect &&
-                        (waited < 3000 || (connectInFlight && waited < MAX_DIAL_WAIT_MS))
-                    ) {
+                    while (!isConnected && !userInitiatedDisconnect && (waited < 3000 || attempts.isPending)) {
                         kotlinx.coroutines.delay(250)
                         waited += 250
                     }
@@ -1677,28 +1622,21 @@ class MainActivity : AppCompatActivity() {
         userInitiatedDisconnect = true
         reconnectJob?.cancel()
         reconnectJob = null
-        streamClient?.disconnect()
-        // Reset display config so next connect defers decoder init until config arrives
-        displayWidth = 0
-        displayHeight = 0
-        desktopWidth = 0
-        desktopHeight = 0
-        displayFlipHorizontal = false
-        displayFlipVertical = false
-        runOnUiThread {
-            binding.textureView.visibility = View.GONE
-            applyTextureTransform()
+        attempts.current?.let { attempt ->
+            attempt.client.close()
+            onAttemptEnded(attempt) // directly: the client's own report may come late or, while pending, never
         }
+        resetStreamState()
         log("Disconnected")
     }
 
-    private fun startPingTimer() {
+    private fun startPingTimer(client: StreamClient) {
         stopPingTimer()
         pingJob =
             lifecycleScope.launch(Dispatchers.IO) {
                 while (true) {
                     kotlinx.coroutines.delay(1000) // Ping every 1 second
-                    streamClient?.sendPing()
+                    client.sendPing()
                 }
             }
     }
@@ -1888,8 +1826,7 @@ class MainActivity : AppCompatActivity() {
         checklistRunnable?.let { checklistHandler.removeCallbacks(it) }
         checklistRunnable = null
         if (!shouldRun) {
-            checklistProbeJob?.cancel()
-            checklistProbeJob = null
+            cancelChecklistProbe()
             return
         }
         checklistRunnable =
@@ -1900,6 +1837,17 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         checklistHandler.post(checklistRunnable!!)
+    }
+
+    /**
+     * Closes the probe's socket too: cancelling the job alone would leave it free to connect
+     * later, as a newer client that takes the Mac's slot from the stream.
+     */
+    private fun cancelChecklistProbe() {
+        checklistProbeJob?.cancel()
+        checklistProbeJob = null
+        checklistProbeSocket?.close()
+        checklistProbeSocket = null
     }
 
     private fun updateChecklist() {
@@ -1934,29 +1882,20 @@ class MainActivity : AppCompatActivity() {
         // Check Mac Server (try to connect to port). One probe at a time; kept so
         // stopChecklistUpdates() can cancel it.
         if (checklistProbeJob?.isActive == true) return
+        // A connect (user tap or auto-reconnect) is being set up: a probe now would
+        // land on the Mac as a newer client and evict it (#70). Decided here on the main
+        // thread, where attempts begin; one that begins later closes the probe's socket.
+        if (attempts.isPending) return
+        val port = PreferencesManager.parsePort(binding.portInput.text) ?: PreferencesManager.DEFAULT_PORT
+        val probeSocket = SocketSlot()
+        checklistProbeSocket = probeSocket
         checklistProbeJob =
             lifecycleScope.launch(Dispatchers.IO) {
-                // While streaming the checklist is stale by definition — a probe
-                // would also steal the single client slot. Report connected state.
-                if (isConnected) {
-                    runOnUiThread {
-                        updateChecklistItem(binding.checkMacServer, true)
-                        updateMainStatus(true)
-                        binding.statusText.text = "Connected - Streaming active"
-                    }
-                    return@launch
-                }
-
-                // A connect (user tap or auto-reconnect) is being set up: a probe now would
-                // land on the Mac as a newer client and evict it (#70).
-                if (connectInFlight || !isActive) return@launch
-                val port =
-                    PreferencesManager.parsePort(binding.portInput.text) ?: PreferencesManager.DEFAULT_PORT
-                val isServerRunning = checkServerRunning("127.0.0.1", port)
+                val isServerRunning = checkServerRunning(probeSocket, "127.0.0.1", port)
                 if (!isActive) return@launch
                 runOnUiThread {
                     // Final check before updating UI
-                    if (isConnected || !checklistRequested) return@runOnUiThread
+                    if (probeSocket !== checklistProbeSocket || !checklistRequested) return@runOnUiThread
 
                     updateChecklistItem(binding.checkMacServer, isServerRunning)
                     // A live tunnel proves cable + adb in one shot; charge-managed
@@ -2015,12 +1954,12 @@ class MainActivity : AppCompatActivity() {
      * ADB daemon doesn't send anything, so read will timeout → false.
      */
     private fun checkServerRunning(
+        slot: SocketSlot,
         host: String,
         port: Int,
-    ): Boolean {
-        var socket: Socket? = null
-        return try {
-            socket = Socket()
+    ): Boolean =
+        try {
+            val socket = slot.open()
             socket.connect(InetSocketAddress(host, port), 400) // connect timeout
             socket.soTimeout = 700 // read timeout: advert window + adb hop + scheduling slack
 
@@ -2042,11 +1981,6 @@ class MainActivity : AppCompatActivity() {
             // Timeout, connection refused, or other error = server not running
             false
         } finally {
-            try {
-                socket?.close()
-            } catch (e: Exception) {
-                // ignore
-            }
+            slot.close()
         }
-    }
 }

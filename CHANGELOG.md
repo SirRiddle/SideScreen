@@ -11,6 +11,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+<a id="1.3.1"></a>
+## [1.3.1] - 2026-12-24
+
+Fixes for connections that overlap or replace each other, and for a tablet decoder that often ran slower than it could.
+
+### Fixed
+- **Mac: the picture no longer freezes for good when a new connection replaces the old one.** If the switch came while a frame was still being sent, the Mac app waited for that frame forever and sent nothing more until it was restarted. The old connection's late "disconnected" could also pause the video of the new one.
+- **Android: the video decoder no longer starts in a slower mode when the panel is late to switch.** The app asks the panel for its fastest refresh rate on connecting, but set the decoder up for whatever rate the panel had a moment later. If the panel was still switching, the decoder stayed slower for the whole session: on a OnePlus Pad 3 about 10 instead of 8 ms per frame while scrolling, in 25 of 68 test connections. The app now sets it up for the requested rate if the decoder supports that at the stream's size, and starts it the way it did before if the decoder refuses.
+- **Android: a connection attempt that has been replaced can no longer disturb the new one.** When two attempts overlapped, for example on switching between USB and WiFi or during an automatic reconnect, a late "disconnected" from the old one could end fullscreen, stop the latency pings and restart the USB checklist, whose test connection could take the Mac's only client slot from the new stream. The app now follows one attempt at a time. Starting another closes the previous one's connection at any stage, even while it is still trying the Mac's Wi-Fi and VPN addresses, and ignores anything it still reports.
+- Android: the Connect button is disabled while a USB connection is being set up, and automatic reconnect no longer starts another attempt while one is still running, however long it takes.
+- Android: a USB connection attempt gives up on an address after 5 seconds without an answer. It could wait much longer before.
+
+### Upgrading
+- **Android:** updates 1.2.0 or later in place.
+- **Mac:** Side Screen's updater offers this version, or download it below.
+- **Both apps** work with older versions of the other: the streaming protocol does not change. Update both to get all the fixes.
+
+---
+
 <a id="1.3.0"></a>
 ## [1.3.0] - 2026-12-23
 

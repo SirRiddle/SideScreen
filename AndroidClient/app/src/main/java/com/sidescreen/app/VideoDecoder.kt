@@ -43,7 +43,8 @@ class VideoDecoder(
 
     private val frameTimes = ArrayDeque<Long>(120)
 
-    private val displayRefreshRate = display?.refreshRate ?: 60f
+    private val panelRate = display?.refreshRate ?: 60f
+    private val requestedRate = display?.let { HighRefreshMode.pick(it).refreshRate } ?: panelRate
 
     private var currentWidth = initialWidth
     private var currentHeight = initialHeight
@@ -103,19 +104,36 @@ class VideoDecoder(
     }
 
     private fun setupDecoder() {
-        decoderThread = HandlerThread("DecoderThread", Process.THREAD_PRIORITY_DISPLAY).also { it.start() }
-        decoderHandler = Handler(decoderThread!!.looper)
-
         // Find a decoder that supports our resolution (prefer HW, fallback to SW)
-        val decoderName = findBestDecoder(currentWidth, currentHeight)
+        val (decoderName, rate) = findBestDecoder(currentWidth, currentHeight)
         diagLog("setupDecoder: ${currentWidth}x$currentHeight, decoder=$decoderName")
 
+        if (rate.toInt() != panelRate.toInt()) {
+            try {
+                startDecoder(decoderName, rate)
+                return
+            } catch (e: Exception) {
+                diagLog("Decoder refused ${rate}Hz: ${e.message} — using the panel's ${panelRate}Hz")
+                availableInputBuffers.clear()
+            }
+        }
+        startDecoder(decoderName, panelRate)
+    }
+
+    /** At any other rate than the panel's, only the full low-latency config is tried. */
+    private fun startDecoder(
+        decoderName: String?,
+        rate: Float,
+    ) {
         val codec =
             if (decoderName != null) {
                 MediaCodec.createByCodecName(decoderName)
             } else {
                 MediaCodec.createDecoderByType(mime)
             }
+
+        decoderThread = HandlerThread("DecoderThread", Process.THREAD_PRIORITY_DISPLAY).also { it.start() }
+        decoderHandler = Handler(decoderThread!!.looper)
 
         val callback =
             object : MediaCodec.Callback() {
@@ -185,7 +203,7 @@ class VideoDecoder(
         try {
             format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             format.setInteger(MediaFormat.KEY_PRIORITY, 0)
-            format.setInteger(MediaFormat.KEY_OPERATING_RATE, displayRefreshRate.toInt())
+            format.setInteger(MediaFormat.KEY_OPERATING_RATE, rate.toInt())
             format.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
             // MediaTek's pre-Android-10 ACodec maps this vendor key to
             // OMX.MTK.index.param.video.LowLatencyDecode (the Miracast sink mode),
@@ -196,6 +214,10 @@ class VideoDecoder(
             diagLog("Configured with full low-latency")
         } catch (e: Exception) {
             diagLog("Full low-latency config failed: ${e.message}")
+            if (rate != panelRate) {
+                discardUnstarted(codec)
+                throw e
+            }
             codec.reset()
             codec.setCallback(callback, decoderHandler)
         }
@@ -235,55 +257,51 @@ class VideoDecoder(
             } catch (e: Exception) {
                 diagLog("All configure attempts failed: ${e.message}")
                 Log.e(TAG, "All configure attempts failed", e)
-                codec.release()
-                decoderThread?.quitSafely()
-                decoderThread = null
-                decoderHandler = null
+                discardUnstarted(codec)
                 throw e
             }
         }
 
-        codec.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT)
         needsKeyframe = true
         try {
+            codec.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT)
             codec.start()
         } catch (e: Exception) {
             // Seen on a Redmi Pad (Android 15) after a mid-session resolution change:
             // configure succeeded but start threw. Clean up and let the caller recover.
             diagLog("Decoder start failed: ${e.message}")
             Log.e(TAG, "Decoder start failed", e)
-            codec.release()
-            decoderThread?.quitSafely()
-            decoderThread = null
-            decoderHandler = null
+            discardUnstarted(codec)
             throw e
         }
         isRunning = true
         decoder = codec
         diagLog(
-            "Decoder started: ${currentWidth}x$currentHeight @ ${displayRefreshRate}Hz, " +
+            "Decoder started: ${currentWidth}x$currentHeight @ ${rate}Hz (panel ${panelRate}Hz), " +
                 "surface=$surface, valid=${surface.isValid}",
         )
+    }
+
+    private fun discardUnstarted(codec: MediaCodec) {
+        codec.release()
+        decoderThread?.quitSafely()
+        decoderThread = null
+        decoderHandler = null
     }
 
     /**
      * Find the best decoder for [mime] at the given resolution.
      * Prefers hardware decoders, falls back to software if HW can't handle the resolution.
-     * Returns codec name to use with MediaCodec.createByCodecName(), or null for default.
+     * Returns the codec name to use with MediaCodec.createByCodecName(), or null for default, and
+     * the rate to set it up for (see [DecoderChoice.pick]).
      */
     private fun findBestDecoder(
         width: Int,
         height: Int,
-    ): String? {
+    ): DecoderChoice.Choice {
         try {
-            val codecList = MediaCodecList(MediaCodecList.ALL_CODECS)
-            val targetRate = displayRefreshRate.toDouble().coerceAtLeast(30.0)
-            var hwRateDecoder: String? = null
-            var hwSizeDecoder: String? = null
-            var swRateDecoder: String? = null
-            var swSizeDecoder: String? = null
-
-            for (info in codecList.codecInfos) {
+            val candidates = mutableListOf<DecoderChoice.Candidate>()
+            for (info in MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos) {
                 if (info.isEncoder) continue
                 val caps =
                     try {
@@ -297,51 +315,37 @@ class VideoDecoder(
                     !info.name.startsWith("c2.android.") &&
                         !info.name.startsWith("OMX.google.")
                 val supported = videoCaps.isSizeSupported(width, height)
-                val rateSupported =
+                val supportsRate = { rate: Float ->
                     supported &&
                         try {
-                            videoCaps.areSizeAndRateSupported(width, height, targetRate)
+                            videoCaps.areSizeAndRateSupported(width, height, rate.toDouble().coerceAtLeast(30.0))
                         } catch (_: Exception) {
                             false
                         }
+                }
 
                 diagLog(
                     "$mime decoder '${info.name}': " +
                         "width=${videoCaps.supportedWidths}, " +
                         "height=${videoCaps.supportedHeights}, " +
                         "hw=$isHardware, supports ${width}x$height=$supported, " +
-                        "supports @${"%.0f".format(targetRate)}fps=$rateSupported",
+                        "supports @${"%.0f".format(requestedRate)}fps=${supportsRate(requestedRate)}",
                 )
-
-                if (supported) {
-                    if (isHardware && rateSupported && hwRateDecoder == null) {
-                        hwRateDecoder = info.name
-                    } else if (isHardware && hwSizeDecoder == null) {
-                        hwSizeDecoder = info.name
-                    } else if (!isHardware && rateSupported && swRateDecoder == null) {
-                        swRateDecoder = info.name
-                    } else if (!isHardware && swSizeDecoder == null) {
-                        swSizeDecoder = info.name
-                    }
-                }
+                if (supported) candidates += DecoderChoice.Candidate(info.name, isHardware, supportsRate)
             }
 
-            // Prefer hardware that advertises the target refresh rate, then any
-            // hardware decoder for the size, then software as a last resort.
-            val chosen = hwRateDecoder ?: hwSizeDecoder ?: swRateDecoder ?: swSizeDecoder
-            if (chosen != null) {
-                diagLog(
-                    "Selected decoder: $chosen " +
-                        "(rateSupported=${chosen == hwRateDecoder || chosen == swRateDecoder})",
-                )
+            val choice = DecoderChoice.pick(candidates, requestedRate, panelRate)
+            if (choice.name != null) {
+                val rateSupported = candidates.first { it.name == choice.name }.supportsRate(choice.rate)
+                diagLog("Selected decoder: ${choice.name} (rateSupported=$rateSupported)")
             } else {
                 diagLog("No decoder supports ${width}x$height — will use default")
             }
-            return chosen
+            return choice
         } catch (e: Exception) {
             diagLog("Decoder search failed: ${e.message}")
         }
-        return null
+        return DecoderChoice.Choice(null, panelRate)
     }
 
     /** Synchronized with [release], which must not free the codec while a frame is being copied into it. */

@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Mac: less delay while typing at 120 Hz.** On an idle Mac the video encoder slows down when only a little changes on screen, and each frame takes two to three times as long to encode. On Apple Silicon, with "Low latency at 120 Hz" on, the app now notices when frames take 18 ms or more and keeps the encoder awake: for 4 seconds at first, and for up to 30 at a time once that has clearly helped and most frames are slow without it. While frames encode quickly, as they do on a busy Mac or during steady video, it stays off. If the Mac gets busy while it runs, frames can take about 1 ms longer until the next check. It also stops within seconds of the last activity, and when the stream pauses, the display sleeps or the tablet disconnects. Measured on an idle M4 Pro with a separate encoder test at 2384x1536, not in the app: 13.5 ms per frame instead of 29 while typing, for about 0.3 W more.
+
 ---
 
 <a id="1.3.1"></a>

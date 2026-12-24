@@ -29,9 +29,6 @@ final class EncoderKeepWarm {
     static let frameHeight = 1536
     static let framesPerSecond = 12.0
 
-    /// `defaults write com.sidescreen.app SideScreen_encoderKeepWarm -bool NO`
-    /// turns it off without a restart, to compare frame age with and without.
-    private static let overrideKey = "SideScreen_encoderKeepWarm"
     /// While the encoder is slow but this isn't running (caret blinking,
     /// nobody typing), look at the input state at most this often.
     private static let recheckIntervalNs: UInt64 = 50_000_000
@@ -63,6 +60,7 @@ final class EncoderKeepWarm {
     /// frame, after it was handed on: only bookkeeping happens here, and none at
     /// all when another thread holds the lock, so the next one isn't held up.
     func noteFrame(at now: UInt64) {
+        guard TestArm.current.warm else { return }
         let shouldCheck = stateLock.withLockIfAvailable { state -> Bool in
             state.policy.noteFrame(at: now)
             return state.claimCheck(at: now)
@@ -73,6 +71,7 @@ final class EncoderKeepWarm {
     /// A real frame was in the encoder from `start` to `end`. Called on the
     /// encoder's output thread, with the same care.
     func noteEncode(from start: UInt64, to end: UInt64) {
+        guard TestArm.current.warm else { return }
         let shouldCheck = stateLock.withLockIfAvailable { state -> Bool in
             state.policy.noteEncode(from: start, to: end)
             return state.claimCheck(at: end)
@@ -128,6 +127,7 @@ final class EncoderKeepWarm {
         timer.setEventHandler { [weak self] in self?.tick() }
         self.timer = timer
         timer.resume()
+        debugLog("TEST keep-warm on")
     }
 
     private func tick() {
@@ -145,6 +145,7 @@ final class EncoderKeepWarm {
     }
 
     private func stop() {
+        if timer != nil { debugLog("TEST keep-warm off") }
         timer?.cancel()
         timer = nil
         helper = nil
@@ -158,12 +159,13 @@ final class EncoderKeepWarm {
     }
 
     private static var isEnabled: Bool {
-        UserDefaults.standard.object(forKey: overrideKey) as? Bool ?? true
+        TestArm.current.warm
     }
 
     /// Time since the last key press, pointer move or tablet touch (those
     /// arrive as posted events) in this login session.
     private static func inputAgeNs() -> UInt64 {
+        if TestArm.current.force { return 0 }
         guard let anyInput = CGEventType(rawValue: ~0) else { return .max }
         let seconds = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInput)
         guard seconds.isFinite, seconds >= 0, seconds < 1_000_000 else { return .max }

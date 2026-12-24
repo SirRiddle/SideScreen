@@ -28,7 +28,7 @@ struct KeepWarmPolicy {
     }
 
     /// An encode that took this long is slow.
-    static let slowEncodeNs: UInt64 = 18_000_000
+    static var slowEncodeNs: UInt64 { TestArm.current.slowEncodeNs }
     /// The encoder is slow when this many of the last `encodeWindow` frames were.
     /// Typing on an idle Mac makes nearly all of them slow, fast motion there
     /// every fourth; on a busy Mac it is one in a hundred.
@@ -164,7 +164,7 @@ struct KeepWarmPolicy {
     }
 
     func isEncoderSlow(at now: UInt64) -> Bool {
-        blockers.isEmpty && now < slowUntilNs && now < lastEncodeNs + Self.encodeGapNs
+        blockers.isEmpty && (TestArm.current.always || (now < slowUntilNs && now < lastEncodeNs + Self.encodeGapNs))
     }
 
     func shouldRun(at now: UInt64, inputAgeNs: UInt64) -> Bool {

@@ -55,6 +55,46 @@ class ScreenCapture {
     /// Set once in setupForVirtualDisplay, before any frame arrives; nil when
     /// this stream doesn't use it.
     private var keepWarm: EncoderKeepWarm?
+    private var armTimer: DispatchSourceTimer?
+
+    private func startArmPolling() {
+        _ = FrameTrace.shared // opens its file now, not on the first frame
+        armTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 2, repeating: 0.5)
+        timer.setEventHandler { [weak self] in
+            guard let arm = TestArm.readFile(), arm != TestArm.current else { return }
+            self?.switchArm(to: arm)
+        }
+        timer.resume()
+        armTimer = timer
+    }
+
+    /// Every change rebuilds encoder and capture, also when only the keep-warm
+    /// differs, so that all arms start from the same disturbance.
+    private func switchArm(to arm: TestArm) {
+        guard isStreaming, encoder != nil else { return }
+        guard !arm.warm || keepWarm != nil else {
+            debugLog("TEST ARM REFUSED \(arm.name): no keep-warm, 'Low latency at 120 Hz' is off")
+            return
+        }
+        guard !stateLock.withLock({ $0.fallbackActive }) else {
+            debugLog("TEST ARM REFUSED \(arm.name): capture is on CGDisplayStream")
+            return
+        }
+        guard !gateLock.withLock({ $0.clientPaused }) else { return } // no client: try again at the next poll
+        // As when a client is replaced: no frame reaches the old encoder while
+        // it is swapped, and the helper's session is closed before the new one opens.
+        pauseCapture()
+        TestArm.set(arm)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            guard let self, self.isStreaming else { return }
+            self.rebuildEncoder()
+            self.restartAttempted = false
+            debugLog("TEST ARM \(arm.name)")
+            self.resumeCapture()
+        }
+    }
     /// True between startStreaming and stopStreaming. Guards wake-triggered
     /// restarts from re-enabling capture after a stop.
     private var isStreaming = false
@@ -191,7 +231,11 @@ class ScreenCapture {
             return (nil, started)
         }
         if let f = toEncode { encodeNow(f) }
-        if let startedNs { keepWarm?.noteEncode(from: startedNs, to: DispatchTime.now().uptimeNanoseconds) }
+        if let startedNs {
+            let finishedNs = DispatchTime.now().uptimeNanoseconds
+            keepWarm?.noteEncode(from: startedNs, to: finishedNs)
+            FrameTrace.shared.note("e", ageNs: finishedNs - startedNs)
+        }
     }
 
     /// Pause encoding and drop queued frames when no client is connected.
@@ -242,8 +286,8 @@ class ScreenCapture {
     /// idle. Without this, a client connecting during a static screen would
     /// wait up to one full GOP duration before its decoder could start.
     func requestKeyframeOrReplayCachedFrame(force: Bool = false) {
-        let now = DispatchTime.now().uptimeNanoseconds
         let shouldRequest = keyframeRequestLock.withLock { state -> Bool in
+            let now = DispatchTime.now().uptimeNanoseconds
             if !force,
                state.lastKeyframeOrReplayRequestNs > 0,
                now - state.lastKeyframeOrReplayRequestNs < Self.keyframeRequestThrottleNs {
@@ -263,7 +307,7 @@ class ScreenCapture {
             timescale: 1_000_000
         )
 
-        submitLatestFrame(buffer: cached, pts: pts, arrivalNanos: now)
+        submitLatestFrame(buffer: cached, pts: pts, arrivalNanos: DispatchTime.now().uptimeNanoseconds)
     }
 
     var displayWidth: Int {
@@ -513,7 +557,7 @@ class ScreenCapture {
         let config = SCStreamConfiguration()
         config.width = width
         config.height = height
-        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps * TestArm.current.intervalDivisor))
         // Video-range (16-235) rather than full-range (0-255). VideoToolbox
         // derives the bitstream's VUI full_range_flag from the pixel format,
         // and several Android vendor display paths (Xiaomi/HyperOS among
@@ -523,7 +567,7 @@ class ScreenCapture {
         // default, so it renders identically everywhere.
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         config.showsCursor = true
-        config.queueDepth = 4
+        config.queueDepth = TestArm.current.queueDepth
         config.backgroundColor = .clear
         config.scalesToFit = false
 
@@ -564,12 +608,14 @@ class ScreenCapture {
             }
 
             let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+            let waited = CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), pts).seconds
 
             if let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
                 self.lastPixelBuffer = imageBuffer
                 self.submitLatestFrame(buffer: imageBuffer, pts: pts, arrivalNanos: frameArrivalNanos)
                 // Only new pictures count as activity, not keepalives or replays.
                 self.keepWarm?.noteFrame(at: frameArrivalNanos)
+                if waited > 0 { FrameTrace.shared.note("c", ageNs: UInt64(min(waited, 5) * 1_000_000_000)) }
             } else if let cached = self.lastPixelBuffer {
                 // Frameless sample (rare): re-submit the cached one, freshly
                 // stamped — it passes through the same replaceable slot.
@@ -591,6 +637,7 @@ class ScreenCapture {
 
         isStreaming = true
         keepWarm?.setBlocked(false, by: .stopped)
+        startArmPolling()
 
         // Keep the display awake for the whole streaming session so the virtual
         // display never idle-sleeps (the sleep/wake cycle is what strands the
@@ -965,6 +1012,7 @@ class ScreenCapture {
         isStreaming = false
         streamGeneration &+= 1
         keepWarm?.setBlocked(true, by: .stopped)
+        armTimer?.cancel()
 
         // Cancel frame flow monitor
         stopFrameMonitor()

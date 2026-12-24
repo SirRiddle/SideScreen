@@ -1292,6 +1292,7 @@ class StreamingServer {
         if frameAgeNs > 0 {
             totalFrameAgeNs += frameAgeNs
             profiledFrameCount += 1
+            FrameTrace.shared.note("a", ageNs: frameAgeNs)
         }
 
         let now = DispatchTime.now()

@@ -563,7 +563,7 @@ class ScreenCapture {
 
             if let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
                 // Only new pictures count as activity, not keepalives or replays.
-                self.keepWarm?.noteFrame(at: frameArrivalNanos)
+                self.keepWarm?.noteFrame(at: frameArrivalNanos, shown: pts)
                 self.lastPixelBuffer = imageBuffer
                 self.submitLatestFrame(buffer: imageBuffer, pts: pts, arrivalNanos: frameArrivalNanos)
             } else if let cached = self.lastPixelBuffer {

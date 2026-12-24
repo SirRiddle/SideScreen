@@ -53,9 +53,13 @@ final class EncoderKeepWarm {
     /// A new picture was captured. Called on the capture queue for every
     /// frame: only bookkeeping happens here, and none at all when another
     /// thread holds the lock, because a real frame is waiting behind this call.
-    func noteFrame(at now: UInt64) {
+    /// `shown` is the frame's own timestamp, on the host clock like `now`.
+    func noteFrame(at now: UInt64, shown: CMTime = .invalid) {
+        // NaN for an invalid time, which is outside the range as well.
+        let delay = Double(now) / 1_000_000_000 - shown.seconds
+        let shownAt = (0..<1).contains(delay) ? now - UInt64(delay * 1_000_000_000) : nil
         let shouldCheck = stateLock.withLockIfAvailable { state -> Bool in
-            state.policy.noteFrame(at: now)
+            state.policy.noteFrame(at: now, shownAt: shownAt)
             guard state.policy.blockers.isEmpty, !state.running, !state.checkQueued, now >= state.nextCheckNs else { return false }
             state.checkQueued = true
             state.nextCheckNs = now + Self.recheckIntervalNs

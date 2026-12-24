@@ -55,6 +55,7 @@ class MainActivity : AppCompatActivity() {
     private val cameraPerm by lazy { CameraPermissionManager(this) }
     private lateinit var binding: ActivityMainBinding
     private lateinit var prefs: PreferencesManager
+
     @Volatile private var videoDecoder: VideoDecoder? = null // read by the receive thread for every frame
 
     /** Every connect goes through here, so events from a replaced attempt can't touch the current one. */

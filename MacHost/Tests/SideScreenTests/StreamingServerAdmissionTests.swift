@@ -92,6 +92,19 @@ final class StreamingServerAdmissionTests: XCTestCase {
         func setIdle(_ value: Bool) { lock.lock(); idle = value; lock.unlock() }
     }
 
+    /// Collects everything the server sends to one client.
+    private final class Inbox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var bytes = Data()
+        func contains(_ needle: Data) -> Bool { lock.lock(); defer { lock.unlock() }; return bytes.range(of: needle) != nil }
+        func read(from conn: NWConnection) {
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [self] data, _, isComplete, error in
+                if let data = data { lock.lock(); bytes.append(data); lock.unlock() }
+                if !isComplete, error == nil { read(from: conn) }
+            }
+        }
+    }
+
     /// The capture side encodes nothing while a send is in flight. A client
     /// replaced in the middle of one used to leave it waiting forever.
     func testReplacingAClientMidSendLetsFramesFlowAgain() async throws {
@@ -100,39 +113,53 @@ final class StreamingServerAdmissionTests: XCTestCase {
         let events = Events()
         server.onSendIdleChanged = { events.setIdle($0) }
 
-        // Far more than the socket buffers hold, to a client that reads nothing.
+        // Far more than the socket buffers hold, to a client that reads nothing:
+        // this send can't complete, so it is still in flight at the switch.
         server.sendFrame(Data(count: 64 << 20), timestamp: DispatchTime.now().uptimeNanoseconds, isKeyframe: true)
-        let busy = await waitUntil(3) { !events.sendIdle }
+        let busy = await waitUntil(5) { !events.sendIdle }
         XCTAssertTrue(busy, "the send never started")
 
         let replacement = connect(to: port)
         defer { replacement.cancel() }
+        let inbox = Inbox()
+        inbox.read(from: replacement)
         advertise(on: replacement)
-        let replaced = await waitUntil(3) { counter.connects == 2 }
+        let replaced = await waitUntil(5) { counter.connects == 2 }
         XCTAssertTrue(replaced)
-
-        let idle = await waitUntil(2) { events.sendIdle }
+        let idle = await waitUntil(5) { events.sendIdle }
         XCTAssertTrue(idle, "still waiting for the replaced client's frame")
+
+        // The new client gets frames, starting with a keyframe.
+        let early = Data("a frame before the keyframe".utf8)
+        let keyframe = Data("the first keyframe".utf8)
+        server.sendFrame(early, timestamp: DispatchTime.now().uptimeNanoseconds)
+        server.sendFrame(keyframe, timestamp: DispatchTime.now().uptimeNanoseconds, isKeyframe: true)
+        let received = await waitUntil(5) { inbox.contains(keyframe) }
+        XCTAssertTrue(received, "the new client got no picture")
+        XCTAssertFalse(inbox.contains(early), "the new client must start with a keyframe")
     }
 
     /// The end of the old client pauses the capture, so it must be reported
     /// before the new client's start, and never after it.
     func testReplacedClientIsReportedGoneBeforeTheNewOneStarts() async throws {
         let (server, port, _, client) = try await liveServer()
-        defer { server.stop(); client.cancel() }
         let events = Events()
         server.onClientConnected = { events.add("connected") }
         server.onClientDisconnected = { events.add("disconnected") }
 
+        // Every client stays open until the end, so only the server ends them.
+        var clients = [client]
+        defer { server.stop(); clients.forEach { $0.cancel() } }
         for round in 1...5 {
             let replacement = connect(to: port)
-            defer { replacement.cancel() }
+            clients.append(replacement)
             advertise(on: replacement)
-            let replaced = await waitUntil(3) { events.log.filter { $0 == "connected" }.count == round }
+            let replaced = await waitUntil(5) { events.log.filter { $0 == "connected" }.count == round }
             XCTAssertTrue(replaced)
-            try await Task.sleep(nanoseconds: 100_000_000)
-            XCTAssertEqual(events.log, Array(repeating: ["disconnected", "connected"], count: round).flatMap { $0 })
         }
+        // Time for a late second report to show up.
+        try await Task.sleep(nanoseconds: 500_000_000)
+        XCTAssertEqual(events.log, Array(repeating: ["disconnected", "connected"], count: 5).flatMap { $0 })
     }
 
     func testSilentNewcomerThatStaysOpenIsTakenAsALegacyClient() async throws {

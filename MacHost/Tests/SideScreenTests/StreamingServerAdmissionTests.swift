@@ -81,6 +81,143 @@ final class StreamingServerAdmissionTests: XCTestCase {
         XCTAssertTrue(replaced, "a speaking newcomer must take the slot (connects=\(counter.connects), disconnects=\(counter.disconnects))")
     }
 
+    /// Records the order of the callbacks that drive the capture side.
+    private final class Events: @unchecked Sendable {
+        private let lock = NSLock()
+        private var names: [String] = []
+        private var idle = true
+        var log: [String] { lock.lock(); defer { lock.unlock() }; return names }
+        var sendIdle: Bool { lock.lock(); defer { lock.unlock() }; return idle }
+        func add(_ name: String) { lock.lock(); names.append(name); lock.unlock() }
+        func setIdle(_ value: Bool) { lock.lock(); idle = value; lock.unlock() }
+    }
+
+    /// Collects everything the server sends to one client.
+    private final class Inbox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var bytes = Data()
+        func contains(_ needle: Data) -> Bool { position(of: needle) != nil }
+        func position(of needle: Data) -> Int? { lock.lock(); defer { lock.unlock() }; return bytes.range(of: needle)?.lowerBound }
+        func read(from conn: NWConnection) {
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [self] data, _, isComplete, error in
+                if let data = data { lock.lock(); bytes.append(data); lock.unlock() }
+                if !isComplete, error == nil { read(from: conn) }
+            }
+        }
+    }
+
+    /// The capture side encodes nothing while a send is in flight. A client
+    /// replaced in the middle of one used to leave it waiting forever.
+    func testReplacingAClientMidSendLetsFramesFlowAgain() async throws {
+        let (server, port, counter, client) = try await liveServer()
+        defer { server.stop(); client.cancel() }
+        let events = Events()
+        server.onSendIdleChanged = { events.setIdle($0) }
+
+        // Far more than the socket buffers hold, to a client that reads nothing:
+        // this send can't complete, so it is still in flight at the switch.
+        server.sendFrame(Data(count: 64 << 20), timestamp: DispatchTime.now().uptimeNanoseconds, isKeyframe: true)
+        let busy = await waitUntil(5) { !events.sendIdle }
+        XCTAssertTrue(busy, "the send never started")
+
+        let replacement = connect(to: port)
+        defer { replacement.cancel() }
+        let inbox = Inbox()
+        inbox.read(from: replacement)
+        XCTAssertFalse(events.sendIdle, "the old send must still be in flight at the switch")
+        advertise(on: replacement)
+        let replaced = await waitUntil(5) { counter.connects == 2 }
+        XCTAssertTrue(replaced)
+        let idle = await waitUntil(5) { events.sendIdle }
+        XCTAssertTrue(idle, "still waiting for the replaced client's frame")
+
+        // The new client gets frames, starting with a keyframe.
+        let early = Data("a frame before the keyframe".utf8)
+        let keyframe = Data("the first keyframe".utf8)
+        server.sendFrame(early, timestamp: DispatchTime.now().uptimeNanoseconds)
+        server.sendFrame(keyframe, timestamp: DispatchTime.now().uptimeNanoseconds, isKeyframe: true)
+        let received = await waitUntil(5) { inbox.contains(keyframe) }
+        XCTAssertTrue(received, "the new client got no picture")
+        XCTAssertFalse(inbox.contains(early), "the new client must start with a keyframe")
+    }
+
+    /// The encoder keeps delivering while clients are swapped. Whatever it
+    /// submits at the moment of the switch, a client's first frame is a keyframe.
+    func testEveryClientStartsWithAKeyframeWhileFramesKeepComing() async throws {
+        let (server, port, counter, client) = try await liveServer()
+        let key = Data("<keyframe>".utf8)
+        let delta = Data("<delta>".utf8)
+        let running = Events() // `sendIdle` doubles as the encoder's off switch
+        let encoderDone = expectation(description: "encoder stopped")
+        DispatchQueue(label: "StreamingServerAdmissionTests.encoder").async {
+            var frame = 0
+            while running.sendIdle {
+                let isKeyframe = frame % 8 == 0
+                server.sendFrame(isKeyframe ? key : delta, timestamp: DispatchTime.now().uptimeNanoseconds, isKeyframe: isKeyframe)
+                frame += 1
+                usleep(100)
+            }
+            encoderDone.fulfill()
+        }
+
+        var clients = [client]
+        for round in 2...21 {
+            let replacement = connect(to: port)
+            clients.append(replacement)
+            let inbox = Inbox()
+            inbox.read(from: replacement)
+            advertise(on: replacement)
+            let replaced = await waitUntil(5) { counter.connects == round }
+            XCTAssertTrue(replaced)
+            let streaming = await waitUntil(5) { inbox.contains(key) && inbox.contains(delta) }
+            XCTAssertTrue(streaming, "client \(round) got no frames")
+            if let firstKey = inbox.position(of: key), let firstDelta = inbox.position(of: delta) {
+                XCTAssertLessThan(firstKey, firstDelta, "client \(round) started without a keyframe")
+            }
+        }
+        running.setIdle(false)
+        await fulfillment(of: [encoderDone], timeout: 5)
+        server.stop()
+        clients.forEach { $0.cancel() }
+    }
+
+    /// The end of the old client pauses the capture, so it must be reported
+    /// before the new client's start, and never after it.
+    func testReplacedClientIsReportedGoneBeforeTheNewOneStarts() async throws {
+        let (server, port, _, client) = try await liveServer()
+        let events = Events()
+        server.onClientConnected = { events.add("connected") }
+        server.onClientDisconnected = { events.add("disconnected") }
+
+        // Every client stays open until the end, so only the server ends them.
+        var clients = [client]
+        defer { clients.forEach { $0.cancel() } }
+        for round in 1...5 {
+            let replacement = connect(to: port)
+            clients.append(replacement)
+            advertise(on: replacement)
+            let replaced = await waitUntil(5) { events.log.filter { $0 == "connected" }.count == round }
+            XCTAssertTrue(replaced)
+        }
+        // Time for a late second report to show up.
+        try await Task.sleep(nanoseconds: 500_000_000)
+        let swaps = Array(repeating: ["disconnected", "connected"], count: 5).flatMap { $0 }
+        XCTAssertEqual(events.log, swaps)
+
+        // One more swap right before stop(), so the replaced connection's own
+        // "cancelled" is still on its way: the last client's end counts once.
+        let last = connect(to: port)
+        clients.append(last)
+        advertise(on: last)
+        let lastIn = await waitUntil(5) { events.log.filter { $0 == "connected" }.count == 6 }
+        XCTAssertTrue(lastIn)
+        server.stop()
+        let gone = await waitUntil(5) { events.log.count >= swaps.count + 3 }
+        XCTAssertTrue(gone, "the last client's end was never reported")
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(events.log, swaps + ["disconnected", "connected", "disconnected"])
+    }
+
     func testSilentNewcomerThatStaysOpenIsTakenAsALegacyClient() async throws {
         let (server, port, counter, client) = try await liveServer()
         defer { server.stop(); client.cancel() }

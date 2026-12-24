@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Context for agents working in this repo. Version of record: `VERSION` (currently 1.3.0).
+Context for agents working in this repo. Version of record: `VERSION` (currently 1.3.1).
 
 ## What this is
 
@@ -73,6 +73,7 @@ Hard invariants (golden-byte tests in `HandshakeCodecTests.swift` / `AuthHandsha
 - Private API + no sandbox: entitlements (`SideScreen.entitlements`) disable sandbox and library validation — cannot ship to App Store. Not notarized: manual installs need `xattr -cr` once.
 - **Signing + Sparkle**: builds are signed with the fork's self-signed identity "SideScreen Fork Code Signing" (`scripts/setup_fork_signing.sh` creates it + the Sparkle EdDSA key; CI imports it from secrets `MAC_SIGNING_P12_BASE64`/`MAC_SIGNING_P12_PASSWORD`, appcast signed with `SPARKLE_PRIVATE_KEY`). The designated requirement pins the certificate leaf: TCC grants survive updates and Sparkle only accepts updates from the same identity — never ship an ad-hoc or differently-signed release, or every user re-grants and auto-update breaks. Feed URL + `SUPublicEDKey` live only in `scripts/package_mac_app.sh` (never upstream's). One bundle layout: `package_mac_app.sh` → `sign_app.sh` → `make_dmg.sh`, used by `build_mac.sh`, `build-mac.yml` (signed test DMG artifact per run) and `release.yml`.
 - Default port is **54321** (`SettingsWindow.swift`; Android `PreferencesManager.DEFAULT_PORT`). The running app sets up its own `adb reverse` per device serial on `settings.port`; adb is located by `ADBLocator` (custom path setting, `$ANDROID_HOME`, Homebrew, Android Studio, nix, MacPorts, then the login shell PATH in the background).
+- Single client slot, so everything about a client in `StreamingServer` belongs to one connection: `sendTarget` holds the connection and its generation together, the keyframe gate and `sendInFlight` live on `frameQueue`, and a replaced client is reported gone once, before its successor starts. Its own callbacks arrive later and must change nothing: they used to freeze the new client's video.
 - Single client slot: a new TCP connection cancels the old one; the Android USB checklist probes 127.0.0.1 and can fight a live wireless session.
 - **Android connection attempts have one owner** (`ConnectionAttempts`): `MainActivity.beginAttempt()` wires the new `StreamClient`, makes it current on the main thread and closes the previous one; connect on that attempt's client, never on the shared `streamClient`. Client callbacks take effect only while `attempts.owns(attempt)`. A replaced attempt reports nothing, so `beginAttempt()` itself takes its UI down.
 - Gesture aborts (`cancelActiveRemoteGesture`) must release the synthetic left button for BOTH `.dragging` and `.penDrawing` — pen mode holds the button down for whole strokes, and missing either strands the Mac mouse down until a real click.

@@ -411,6 +411,8 @@ class StreamingServer {
     /// on the side (issue #69). It replaces the live client only once admitted;
     /// a peer that fails or never finishes admission costs the user nothing.
     private var pendingConnection: NWConnection?
+    /// networkQueue-confined: the current connection's end was already reported.
+    private var clientGoneReported = false
 
     private func handleConnection(_ newConnection: NWConnection) {
         debugLog("New connection incoming...")
@@ -431,13 +433,17 @@ class StreamingServer {
         }
         pendingConnection = nil
 
-        // Clean up old connection properly
+        // Clean up old connection properly. Its end is reported here, before the
+        // new client starts: its own "cancelled" arrives late, and would pause
+        // the capture under the new client.
+        connectionReady = false
         if let oldConnection = connection {
             isReceiving = false
             oldConnection.cancel()
+            reportClientGone()
         }
+        clientGoneReported = false
 
-        connectionReady = false
         clientSupportsFrameMetadata = false
         clientIsAvcOnly = false
         clientDecodeLimits = nil
@@ -449,25 +455,45 @@ class StreamingServer {
         startupHeld = false
         waitingForSyncFrame = true
         generationLock.withLock { $0 &+= 1 }
+        // The old connection's sends complete under the old generation and are
+        // not counted, so a frame that was in flight has to be written off here.
+        // Otherwise the sender looks busy forever and no frame is encoded again.
+        frameQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.sendInFlight = 0
+            self.onSendIdleChanged?(true)
+        }
         inputBuffer.removeAll(keepingCapacity: true)
         connection = newConnection
         droppedFrames = 0
 
         newConnection.stateUpdateHandler = { [weak self] state in
+            guard let self = self else { return }
+            // Replaced: adoptConnection already reported it. After stop() there
+            // is no current connection, and the last one still reports its end.
+            if let current = self.connection, current !== newConnection { return }
             debugLog("Connection state: \(state)")
             switch state {
             case .ready:
-                self?.onConnectionReady(newConnection)
+                self.onConnectionReady(newConnection)
             case .failed(let error):
                 debugLog("Connection failed: \(error)")
-                self?.onClientDisconnected?()
+                self.reportClientGone()
             case .cancelled:
                 debugLog("Connection cancelled")
-                self?.onClientDisconnected?()
+                self.reportClientGone()
             default:
                 break
             }
         }
+    }
+
+    /// Once per connection: "failed" is followed by "cancelled", and a client
+    /// that left by itself is still the current one when the next arrives.
+    private func reportClientGone() {
+        guard !clientGoneReported else { return }
+        clientGoneReported = true
+        onClientDisconnected?()
     }
 
     // MARK: - Admission while a client streams (issue #69)
@@ -1143,6 +1169,8 @@ class StreamingServer {
     }
 
     func sendFrame(_ data: Data, timestamp: UInt64, isKeyframe: Bool = false) {
+        // Read before the connection: a replacement in between makes this frame stale.
+        let gen = generationLock.withLock { $0 }
         guard let connection = connection, !isStopped, connectionReady else { return }
 
         // With short-GOP encoding, a fresh client must start on a keyframe —
@@ -1159,7 +1187,7 @@ class StreamingServer {
         // Bounded by age: under sustained uplink congestion NWConnection would
         // otherwise buffer unboundedly and show the user increasingly stale video.
         frameQueue.async { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.generationLock.withLock({ $0 }) == gen else { return }
 
             let sendAge = DispatchTime.now().uptimeNanoseconds - timestamp
             if !isKeyframe && sendAge > Self.maxFrameSendAgeNs {
@@ -1177,7 +1205,6 @@ class StreamingServer {
 
             let packet = self.makeFramePacket(data, timestamp: timestamp, isKeyframe: isKeyframe)
 
-            let gen = self.generationLock.withLock { $0 }
             self.sendInFlight += 1
             if self.sendInFlight == 1 {
                 self.onSendIdleChanged?(false)

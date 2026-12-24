@@ -81,6 +81,60 @@ final class StreamingServerAdmissionTests: XCTestCase {
         XCTAssertTrue(replaced, "a speaking newcomer must take the slot (connects=\(counter.connects), disconnects=\(counter.disconnects))")
     }
 
+    /// Records the order of the callbacks that drive the capture side.
+    private final class Events: @unchecked Sendable {
+        private let lock = NSLock()
+        private var names: [String] = []
+        private var idle = true
+        var log: [String] { lock.lock(); defer { lock.unlock() }; return names }
+        var sendIdle: Bool { lock.lock(); defer { lock.unlock() }; return idle }
+        func add(_ name: String) { lock.lock(); names.append(name); lock.unlock() }
+        func setIdle(_ value: Bool) { lock.lock(); idle = value; lock.unlock() }
+    }
+
+    /// The capture side encodes nothing while a send is in flight. A client
+    /// replaced in the middle of one used to leave it waiting forever.
+    func testReplacingAClientMidSendLetsFramesFlowAgain() async throws {
+        let (server, port, counter, client) = try await liveServer()
+        defer { server.stop(); client.cancel() }
+        let events = Events()
+        server.onSendIdleChanged = { events.setIdle($0) }
+
+        // Far more than the socket buffers hold, to a client that reads nothing.
+        server.sendFrame(Data(count: 64 << 20), timestamp: DispatchTime.now().uptimeNanoseconds, isKeyframe: true)
+        let busy = await waitUntil(3) { !events.sendIdle }
+        XCTAssertTrue(busy, "the send never started")
+
+        let replacement = connect(to: port)
+        defer { replacement.cancel() }
+        advertise(on: replacement)
+        let replaced = await waitUntil(3) { counter.connects == 2 }
+        XCTAssertTrue(replaced)
+
+        let idle = await waitUntil(2) { events.sendIdle }
+        XCTAssertTrue(idle, "still waiting for the replaced client's frame")
+    }
+
+    /// The end of the old client pauses the capture, so it must be reported
+    /// before the new client's start, and never after it.
+    func testReplacedClientIsReportedGoneBeforeTheNewOneStarts() async throws {
+        let (server, port, _, client) = try await liveServer()
+        defer { server.stop(); client.cancel() }
+        let events = Events()
+        server.onClientConnected = { events.add("connected") }
+        server.onClientDisconnected = { events.add("disconnected") }
+
+        for round in 1...5 {
+            let replacement = connect(to: port)
+            defer { replacement.cancel() }
+            advertise(on: replacement)
+            let replaced = await waitUntil(3) { events.log.filter { $0 == "connected" }.count == round }
+            XCTAssertTrue(replaced)
+            try await Task.sleep(nanoseconds: 100_000_000)
+            XCTAssertEqual(events.log, Array(repeating: ["disconnected", "connected"], count: round).flatMap { $0 })
+        }
+    }
+
     func testSilentNewcomerThatStaysOpenIsTakenAsALegacyClient() async throws {
         let (server, port, counter, client) = try await liveServer()
         defer { server.stop(); client.cancel() }

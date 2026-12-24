@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Mac: the picture no longer freezes for good when a new connection replaces the old one.** If the switch came while a frame was still being sent, the Mac app waited for that frame forever and sent nothing more until it was restarted. The old connection's late "disconnected" could also pause the video of the new one.
+
 ---
 
 <a id="1.3.0"></a>

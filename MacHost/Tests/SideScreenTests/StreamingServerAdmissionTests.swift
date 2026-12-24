@@ -86,10 +86,14 @@ final class StreamingServerAdmissionTests: XCTestCase {
         private let lock = NSLock()
         private var names: [String] = []
         private var idle = true
+        private var changes: [Bool] = []
         var log: [String] { lock.lock(); defer { lock.unlock() }; return names }
         var sendIdle: Bool { lock.lock(); defer { lock.unlock() }; return idle }
+        /// Every idle report since the last `clearIdleChanges()`.
+        var idleChanges: [Bool] { lock.lock(); defer { lock.unlock() }; return changes }
+        func clearIdleChanges() { lock.lock(); changes = []; lock.unlock() }
         func add(_ name: String) { lock.lock(); names.append(name); lock.unlock() }
-        func setIdle(_ value: Bool) { lock.lock(); idle = value; lock.unlock() }
+        func setIdle(_ value: Bool) { lock.lock(); idle = value; changes.append(value); lock.unlock() }
     }
 
     /// Collects everything the server sends to one client.
@@ -130,6 +134,7 @@ final class StreamingServerAdmissionTests: XCTestCase {
         XCTAssertTrue(replaced)
         let idle = await waitUntil(5) { events.sendIdle }
         XCTAssertTrue(idle, "still waiting for the replaced client's frame")
+        events.clearIdleChanges()
 
         // The new client gets frames, starting with a keyframe.
         let early = Data("a frame before the keyframe".utf8)
@@ -139,6 +144,11 @@ final class StreamingServerAdmissionTests: XCTestCase {
         let received = await waitUntil(5) { inbox.contains(keyframe) }
         XCTAssertTrue(received, "the new client got no picture")
         XCTAssertFalse(inbox.contains(early), "the new client must start with a keyframe")
+
+        // Its sends are counted from zero. With the lost one still counted, the
+        // sender would never look busy again and nothing would hold back the capture.
+        let counted = await waitUntil(5) { events.idleChanges == [false, true] }
+        XCTAssertTrue(counted, "one send must report busy, then idle: \(events.idleChanges)")
     }
 
     /// The encoder keeps delivering while clients are swapped. Whatever it

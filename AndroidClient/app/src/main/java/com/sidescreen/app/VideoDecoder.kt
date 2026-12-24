@@ -22,7 +22,7 @@ class VideoDecoder(
     // and recreate the decoder (see MainActivity.onStreamCodecSelected).
     val mime: String = MediaFormat.MIMETYPE_VIDEO_HEVC,
 ) {
-    private var decoder: MediaCodec? = null
+    @Volatile private var decoder: MediaCodec? = null
     private var decoderThread: HandlerThread? = null
     private var decoderHandler: Handler? = null
 
@@ -344,6 +344,8 @@ class VideoDecoder(
         return null
     }
 
+    /** Synchronized with [release], which must not free the codec while a frame is being copied into it. */
+    @Synchronized
     fun decode(
         frameData: ByteArray,
         frameSize: Int = frameData.size,
@@ -594,6 +596,7 @@ class VideoDecoder(
         }
     }
 
+    @Synchronized
     fun release() {
         isRunning = false
         try {

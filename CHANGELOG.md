@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Android: a connection attempt that has been replaced can no longer disturb the new one.** When two attempts overlapped, for example on switching between USB and WiFi or during an automatic reconnect, a late "disconnected" from the old one could end fullscreen, stop the latency pings and restart the USB checklist, whose test connection could take the Mac's only client slot from the new stream. The app now follows one attempt at a time. Starting another closes the previous one's connection at any stage, even while it is still trying the Mac's Wi-Fi and VPN addresses, and ignores anything it still reports.
+- Android: the Connect button is disabled while a USB connection is being set up, and automatic reconnect no longer starts another attempt while one is still running, however long it takes.
+- Android: a USB connection attempt gives up on an address after 5 seconds without an answer. It could wait much longer before.
+
 ---
 
 <a id="1.3.0"></a>
